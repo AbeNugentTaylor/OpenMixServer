@@ -23,6 +23,17 @@ if (args.Contains("--dumpcards"))
 
 if (args.Contains("--scan"))
 {
+    // paired boards first: one that Windows holds a link to doesn't advertise, so the scan can't show it
+    var pairedProbe = new DropMixBoard();
+    var paired = await pairedProbe.FindPairedBoardsAsync(includeOta: true);
+    Console.WriteLine(paired.Count == 0 ? "no paired DropMix boards in Windows." : "paired in Windows:");
+    foreach (var p in paired)
+    {
+        var dev = await Windows.Devices.Bluetooth.BluetoothLEDevice.FromIdAsync(p.Id);
+        Console.WriteLine($"PAIRED {(dev?.BluetoothAddress ?? 0):X12}  link {dev?.ConnectionStatus.ToString() ?? "?"}  '{p.Name}'");
+        dev?.Dispose();
+    }
+
     // list every BLE advertiser for a while, flagging DropMix boards
     var seen = new Dictionary<ulong, string>();
     var w = new Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher
@@ -78,7 +89,8 @@ board.BatteryLevelChanged += p => Console.WriteLine($"  battery: {p}%");
 Console.WriteLine("scanning for a DropMix board (15s)...");
 if (!await board.ConnectAsync(TimeSpan.FromSeconds(15)))
 {
-    Console.WriteLine("no board found. Pair the board in Windows Bluetooth settings and try again.");
+    Console.WriteLine("no board found. Turn the board on, close DropMix/OpenMix on other devices, and try again.");
+    Console.WriteLine("Run with --scan to see whether Windows lists it as paired and whether it's advertising.");
     return 0;
 }
 

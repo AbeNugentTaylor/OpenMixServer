@@ -12,6 +12,11 @@ dotnet run --project src/OpenMix.Board.TestConsole -- <content>/data/cards.csv -
 ```
 - The board takes one connection at a time. **Close DropMix on the phone** before the PC can see it
   (a connected board stops advertising).
+- **Boards already paired in Windows Settings are opened directly** (`DropMixBoard.FindPairedBoardsAsync`,
+  by device id) before any scan. Windows often keeps a link open to a paired board, and a connected board
+  stops advertising, so the advert scan alone could never find it. If the paired board doesn't answer
+  within 8 s (off, out of range, or held by the phone), the driver falls back to scanning.
+  `OpenMix.Board.TestConsole -- --scan` lists paired boards and their link state before the advert scan.
 - Pairing is done from code (`DropMixBoard.EnsurePairedAsync`, Just Works). Pairing it to the PC
   removed the phone's bond once; the phone app re-pairs by itself.
 - `/api/info` → `boardStatus` {state: scanning | searching | connected | lost, name, firmware, battery}.

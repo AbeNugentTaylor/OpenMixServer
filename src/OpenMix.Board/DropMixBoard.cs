@@ -69,55 +69,116 @@ public sealed class DropMixBoard : IAsyncDisposable
     /// <summary>BluetoothBoardReader: not board-ready within 8 s of connecting → disconnect, connection failed.</summary>
     public static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(8);
 
+    /// <summary>Find a board and connect. Boards already paired with Windows are opened directly first
+    /// (see <see cref="FindPairedBoardsAsync"/>); otherwise scan adverts. Returns false if none got ready.</summary>
     public async Task<bool> ConnectAsync(TimeSpan timeout, bool includeOta = false)
     {
+        ConnectFailed = false;
+
+        // 1) Paired boards. Once the board is paired in Windows Settings, Windows often keeps (or
+        //    re-opens) a link to it, and a connected board stops advertising, so the scan below never
+        //    hears it. Opening it by its device id works whether or not it's advertising.
+        foreach (var info in await FindPairedBoardsAsync(includeOta).ConfigureAwait(false))
+        {
+            BluetoothLEDevice? dev = null;
+            try { dev = await BluetoothLEDevice.FromIdAsync(info.Id); }
+            catch (Exception ex) { Log?.Invoke($"paired board '{info.Name}': {ex.Message}"); }
+            if (dev == null) { Log?.Invoke($"paired board '{info.Name}' could not be opened"); continue; }
+            Log?.Invoke($"paired board '{info.Name}' ({dev.BluetoothAddress:X12}, link {dev.ConnectionStatus})");
+            if (await TryGetReadyAsync(dev).ConfigureAwait(false)) return true;
+            // Usually it's switched off, out of range, or held by the phone app; fall through to the scan.
+            Log?.Invoke($"paired board '{info.Name}' didn't answer; scanning instead");
+        }
+
+        // 2) Advertising boards (not yet paired, or paired but idle and advertising).
         ulong address = await ScanForBoardAsync(timeout, includeOta).ConfigureAwait(false);
         if (address == 0) return false;
-        var ready = ConnectToAsync(address);
-        if (await Task.WhenAny(ready, Task.Delay(ReadyTimeout)).ConfigureAwait(false) != ready)
-        {
-            Log?.Invoke("BLE Connect: connection failed (not ready within 8 s)");
-            ConnectFailed = true;
-            try { _device?.Dispose(); } catch { }
-            return false;
-        }
-        bool ok = await ready.ConfigureAwait(false);
+        BluetoothLEDevice? found = null;
+        try { found = await BluetoothLEDevice.FromBluetoothAddressAsync(address); }
+        catch (Exception ex) { Log?.Invoke($"FromBluetoothAddressAsync: {ex.Message}"); }
+        if (found == null) { Log?.Invoke("FromBluetoothAddressAsync returned null"); ConnectFailed = true; return false; }
+        bool ok = await TryGetReadyAsync(found).ConfigureAwait(false);
         ConnectFailed = !ok;
         return ok;
     }
     /// <summary>The last attempt found a board but couldn't get it ready (the panel's "ERROR CONNECTING").</summary>
     public bool ConnectFailed { get; private set; }
 
-    async Task<bool> ConnectToAsync(ulong address)
+    /// <summary>Paired Bluetooth LE devices whose Windows name looks like a board ("DropMix …").</summary>
+    public async Task<IReadOnlyList<DeviceInformation>> FindPairedBoardsAsync(bool includeOta = false)
     {
+        try
+        {
+            var all = await DeviceInformation.FindAllAsync(BluetoothLEDevice.GetDeviceSelectorFromPairingState(true));
+            var boards = all.Where(d => IsBoardName(d.Name, includeOta)).ToList();
+            if (boards.Count > 0) Log?.Invoke($"paired boards: {string.Join(", ", boards.Select(b => $"'{b.Name}'"))}");
+            return boards;
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"paired-device lookup failed: {ex.Message}");
+            return Array.Empty<DeviceInformation>();
+        }
+    }
 
-        _device = await BluetoothLEDevice.FromBluetoothAddressAsync(address);
-        if (_device == null) { Log?.Invoke("FromBluetoothAddressAsync returned null"); return false; }
-        _device.ConnectionStatusChanged += (d, _) =>
+    internal static bool IsBoardName(string? name, bool includeOta) =>
+        !string.IsNullOrEmpty(name)
+        && (name.StartsWith(BoardUuids.NamePrefix, StringComparison.OrdinalIgnoreCase)
+            || (includeOta && name.Equals(BoardUuids.OtaName, StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>BluetoothBoardReader: board-ready within <see cref="ReadyTimeout"/> or give up and drop the link.</summary>
+    private async Task<bool> TryGetReadyAsync(BluetoothLEDevice dev)
+    {
+        var ready = ConnectToAsync(dev);
+        if (await Task.WhenAny(ready, Task.Delay(ReadyTimeout)).ConfigureAwait(false) != ready)
+        {
+            Log?.Invoke("BLE Connect: connection failed (not ready within 8 s)");
+            DropDevice(dev);
+            _ = ready.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            return false;
+        }
+        bool ok;
+        try { ok = await ready.ConfigureAwait(false); }
+        catch (Exception ex) { Log?.Invoke($"BLE Connect: {ex.Message}"); ok = false; }
+        if (!ok) DropDevice(dev);
+        return ok;
+    }
+
+    private void DropDevice(BluetoothLEDevice dev)
+    {
+        if (ReferenceEquals(_device, dev)) _device = null;
+        try { dev.Dispose(); } catch { }
+    }
+
+    async Task<bool> ConnectToAsync(BluetoothLEDevice dev)
+    {
+        _device = dev;
+        dev.ConnectionStatusChanged += (d, _) =>
         {
             Log?.Invoke($"link {d.ConnectionStatus}");
             if (d.ConnectionStatus == BluetoothConnectionStatus.Disconnected && _ready) { _ready = false; Disconnected?.Invoke(); }
         };
-        await EnsurePairedAsync(_device).ConfigureAwait(false);
+        await EnsurePairedAsync(dev).ConfigureAwait(false);
         // The app calls requestConnectionPriority(HIGH) after connecting; the Windows 11 equivalent is the
         // throughput-optimised connection interval, which keeps LED/poll writes from queueing.
         try
         {
             if (Windows.Foundation.Metadata.ApiInformation.IsMethodPresent("Windows.Devices.Bluetooth.BluetoothLEDevice", "RequestPreferredConnectionParameters"))
             {
-                var r = _device.RequestPreferredConnectionParameters(BluetoothLEPreferredConnectionParameters.ThroughputOptimized);
+                var r = dev.RequestPreferredConnectionParameters(BluetoothLEPreferredConnectionParameters.ThroughputOptimized);
                 Log?.Invoke($"connection priority: {r.Status}");
             }
         }
         catch (Exception ex) { Log?.Invoke($"connection priority: {ex.Message}"); }
 
-        var svcResult = await _device.GetGattServicesForUuidAsync(BoardUuids.Service, BluetoothCacheMode.Uncached);
+        var svcResult = await dev.GetGattServicesForUuidAsync(BoardUuids.Service, BluetoothCacheMode.Uncached);
         if (svcResult.Status != GattCommunicationStatus.Success || svcResult.Services.Count == 0)
         {
             Log?.Invoke($"card service not found ({svcResult.Status})");
             return false;
         }
         GattDeviceService svc = svcResult.Services[0];
+        if (!ReferenceEquals(_device, dev)) return false;   // timed out and dropped meanwhile
 
         _reqOp     = await GetChar(svc, BoardUuids.ReqOp);
         _dataTx    = await GetChar(svc, BoardUuids.DataTx);
@@ -143,8 +204,9 @@ public sealed class DropMixBoard : IAsyncDisposable
         _opSts.ValueChanged += (_, a) => Trace?.Invoke($"rx OP_STS {Hex(ToBytes(a.CharacteristicValue))}");
 
         await LoadDeviceInfoAsync();
+        if (!ReferenceEquals(_device, dev)) return false;
         _ready = true;
-        Log?.Invoke($"connected to {_device.Name} (fw {FirmwareVersion ?? "?"})");
+        Log?.Invoke($"connected to {dev.Name} (fw {FirmwareVersion ?? "?"})");
         return true;
     }
 
