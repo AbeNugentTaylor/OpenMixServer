@@ -84,8 +84,11 @@ public sealed class DropMixBoard : IAsyncDisposable
             try { dev = await BluetoothLEDevice.FromIdAsync(info.Id); }
             catch (Exception ex) { Log?.Invoke($"paired board '{info.Name}': {ex.Message}"); }
             if (dev == null) { Log?.Invoke($"paired board '{info.Name}' could not be opened"); continue; }
-            Log?.Invoke($"paired board '{info.Name}' ({dev.BluetoothAddress:X12}, link {dev.ConnectionStatus})");
+            ulong pairedAddress = dev.BluetoothAddress;
+            Log?.Invoke($"paired board '{info.Name}' ({pairedAddress:X12}, link {dev.ConnectionStatus})");
+            _securityFailure = false;
             if (await TryGetReadyAsync(dev).ConfigureAwait(false)) return true;
+            if (_securityFailure && await RepairAndRetryAsync(pairedAddress).ConfigureAwait(false)) return true;
             // Usually it's switched off, out of range, or held by the phone app; fall through to the scan.
             Log?.Invoke($"paired board '{info.Name}' didn't answer; scanning instead");
         }
@@ -97,9 +100,11 @@ public sealed class DropMixBoard : IAsyncDisposable
         try { found = await BluetoothLEDevice.FromBluetoothAddressAsync(address); }
         catch (Exception ex) { Log?.Invoke($"FromBluetoothAddressAsync: {ex.Message}"); }
         if (found == null) { Log?.Invoke("FromBluetoothAddressAsync returned null"); ConnectFailed = true; return false; }
-        _justPaired = false;
+        _justPaired = false; _securityFailure = false;
         bool ok = await TryGetReadyAsync(found).ConfigureAwait(false);
-        if (!ok && _justPaired)
+        if (!ok && _securityFailure)
+            ok = await RepairAndRetryAsync(address).ConfigureAwait(false);
+        else if (!ok && _justPaired)
         {
             // Windows re-enumerates a device when it bonds; the object opened before pairing can stop
             // answering GATT calls. Reopen it and try once more now that it's paired.
@@ -160,6 +165,37 @@ public sealed class DropMixBoard : IAsyncDisposable
         $"{ex.GetType().Name} 0x{ex.HResult:X8}{(string.IsNullOrWhiteSpace(ex.Message) ? "" : " " + ex.Message.Trim())}";
 
     private bool _justPaired;
+    /// <summary>The last setup attempt failed because the link wasn't encrypted/authenticated.</summary>
+    private bool _securityFailure;
+
+    /// <summary>ATT security errors (HRESULT 0x8065xxxx = ATT error xx): insufficient authentication (05),
+    /// authorization (08), encryption key size (0C) or encryption (0F).</summary>
+    private static bool IsSecurityError(Exception ex) =>
+        (uint)ex.HResult is 0x80650005 or 0x80650008 or 0x8065000C or 0x8065000F;
+
+    /// <summary>Windows holds a bond the board no longer honours (it reported insufficient encryption):
+    /// remove the pairing, then reopen and pair from scratch, once.</summary>
+    private async Task<bool> RepairAndRetryAsync(ulong address)
+    {
+        Log?.Invoke("link isn't encrypted; removing the Windows pairing and pairing again");
+        try
+        {
+            using (var old = await BluetoothLEDevice.FromBluetoothAddressAsync(address))
+            {
+                if (old?.DeviceInformation.Pairing.IsPaired == true)
+                {
+                    var u = await old.DeviceInformation.Pairing.UnpairAsync();
+                    Log?.Invoke($"unpair: {u.Status}");
+                }
+            }
+            await Task.Delay(2000).ConfigureAwait(false);
+            var fresh = await BluetoothLEDevice.FromBluetoothAddressAsync(address);
+            if (fresh == null) { Log?.Invoke("board not reachable after unpairing; it'll be found by the next scan"); return false; }
+            _securityFailure = false;
+            return await TryGetReadyAsync(fresh).ConfigureAwait(false);
+        }
+        catch (Exception ex) { Log?.Invoke($"re-pair: {Describe(ex)}"); return false; }
+    }
 
     private void DropDevice(BluetoothLEDevice dev)
     {
@@ -238,6 +274,7 @@ public sealed class DropMixBoard : IAsyncDisposable
         catch (Exception ex)
         {
             Log?.Invoke($"failed while {step}: {Describe(ex)}");
+            if (IsSecurityError(ex)) _securityFailure = true;
             return false;
         }
     }
@@ -258,9 +295,12 @@ public sealed class DropMixBoard : IAsyncDisposable
         try
         {
             var r = await custom.PairAsync(DevicePairingKinds.ConfirmOnly | DevicePairingKinds.None, DevicePairingProtectionLevel.Encryption);
+            Log?.Invoke($"pairing (encrypted): {r.Status}");
             if (r.Status != DevicePairingResultStatus.Paired && r.Status != DevicePairingResultStatus.AlreadyPaired)
+            {
                 r = await custom.PairAsync(DevicePairingKinds.ConfirmOnly | DevicePairingKinds.None, DevicePairingProtectionLevel.None);
-            Log?.Invoke($"pairing: {r.Status}");
+                Log?.Invoke($"pairing (no protection): {r.Status}");
+            }
             if (r.Status == DevicePairingResultStatus.Paired) _justPaired = true;
         }
         finally { custom.PairingRequested -= OnReq; }
@@ -295,11 +335,12 @@ public sealed class DropMixBoard : IAsyncDisposable
         finally { watcher.Received -= OnReceived; watcher.Stop(); }
     }
 
-    private static async Task<GattCharacteristic?> GetChar(GattDeviceService svc, Guid uuid)
+    private async Task<GattCharacteristic?> GetChar(GattDeviceService svc, Guid uuid)
     {
         var r = await svc.GetCharacteristicsForUuidAsync(uuid, BluetoothCacheMode.Uncached);
-        return r.Status == GattCommunicationStatus.Success && r.Characteristics.Count > 0
-            ? r.Characteristics[0] : null;
+        if (r.Status == GattCommunicationStatus.Success && r.Characteristics.Count > 0) return r.Characteristics[0];
+        Log?.Invoke($"characteristic {uuid.ToString()[..8]}: {r.Status}{(r.ProtocolError is byte pe ? $" (ATT 0x{pe:X2})" : "")}, {r.Characteristics?.Count ?? 0} found");
+        return null;
     }
 
     private async Task Subscribe(GattCharacteristic c)
@@ -307,8 +348,21 @@ public sealed class DropMixBoard : IAsyncDisposable
         var kind = c.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Notify)
             ? GattClientCharacteristicConfigurationDescriptorValue.Notify
             : GattClientCharacteristicConfigurationDescriptorValue.Indicate;
-        var st = await c.WriteClientCharacteristicConfigurationDescriptorAsync(kind);
-        if (st != GattCommunicationStatus.Success) Log?.Invoke($"subscribe {c.Uuid}: {st}");
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                var st = await c.WriteClientCharacteristicConfigurationDescriptorAsync(kind);
+                if (st != GattCommunicationStatus.Success) Log?.Invoke($"subscribe {c.Uuid}: {st}");
+                return;
+            }
+            catch (Exception ex) when (IsSecurityError(ex) && attempt < 4)
+            {
+                // Right after connecting, Windows may still be bringing up encryption on the link.
+                Log?.Invoke($"subscribe {c.Uuid.ToString()[..8]}: not encrypted yet, retrying ({attempt})");
+                await Task.Delay(750).ConfigureAwait(false);
+            }
+        }
     }
 
     private async Task LoadDeviceInfoAsync()
