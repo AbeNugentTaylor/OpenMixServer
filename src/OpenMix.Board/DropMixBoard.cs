@@ -97,7 +97,19 @@ public sealed class DropMixBoard : IAsyncDisposable
         try { found = await BluetoothLEDevice.FromBluetoothAddressAsync(address); }
         catch (Exception ex) { Log?.Invoke($"FromBluetoothAddressAsync: {ex.Message}"); }
         if (found == null) { Log?.Invoke("FromBluetoothAddressAsync returned null"); ConnectFailed = true; return false; }
+        _justPaired = false;
         bool ok = await TryGetReadyAsync(found).ConfigureAwait(false);
+        if (!ok && _justPaired)
+        {
+            // Windows re-enumerates a device when it bonds; the object opened before pairing can stop
+            // answering GATT calls. Reopen it and try once more now that it's paired.
+            Log?.Invoke("retrying with a fresh connection after pairing");
+            await Task.Delay(1500).ConfigureAwait(false);
+            BluetoothLEDevice? again = null;
+            try { again = await BluetoothLEDevice.FromBluetoothAddressAsync(address); }
+            catch (Exception ex) { Log?.Invoke($"reopen: {Describe(ex)}"); }
+            if (again != null) ok = await TryGetReadyAsync(again).ConfigureAwait(false);
+        }
         ConnectFailed = !ok;
         return ok;
     }
@@ -139,10 +151,15 @@ public sealed class DropMixBoard : IAsyncDisposable
         }
         bool ok;
         try { ok = await ready.ConfigureAwait(false); }
-        catch (Exception ex) { Log?.Invoke($"BLE Connect: {ex.Message}"); ok = false; }
+        catch (Exception ex) { Log?.Invoke($"BLE Connect: {Describe(ex)}"); ok = false; }
         if (!ok) DropDevice(dev);
         return ok;
     }
+
+    private static string Describe(Exception ex) =>
+        $"{ex.GetType().Name} 0x{ex.HResult:X8}{(string.IsNullOrWhiteSpace(ex.Message) ? "" : " " + ex.Message.Trim())}";
+
+    private bool _justPaired;
 
     private void DropDevice(BluetoothLEDevice dev)
     {
@@ -152,62 +169,77 @@ public sealed class DropMixBoard : IAsyncDisposable
 
     async Task<bool> ConnectToAsync(BluetoothLEDevice dev)
     {
-        _device = dev;
-        dev.ConnectionStatusChanged += (d, _) =>
-        {
-            Log?.Invoke($"link {d.ConnectionStatus}");
-            if (d.ConnectionStatus == BluetoothConnectionStatus.Disconnected && _ready) { _ready = false; Disconnected?.Invoke(); }
-        };
-        await EnsurePairedAsync(dev).ConfigureAwait(false);
-        // The app calls requestConnectionPriority(HIGH) after connecting; the Windows 11 equivalent is the
-        // throughput-optimised connection interval, which keeps LED/poll writes from queueing.
+        string step = "opening";
         try
         {
-            if (Windows.Foundation.Metadata.ApiInformation.IsMethodPresent("Windows.Devices.Bluetooth.BluetoothLEDevice", "RequestPreferredConnectionParameters"))
+            _device = dev;
+            dev.ConnectionStatusChanged += (d, _) =>
             {
-                var r = dev.RequestPreferredConnectionParameters(BluetoothLEPreferredConnectionParameters.ThroughputOptimized);
-                Log?.Invoke($"connection priority: {r.Status}");
+                Log?.Invoke($"link {d.ConnectionStatus}");
+                if (d.ConnectionStatus == BluetoothConnectionStatus.Disconnected && _ready) { _ready = false; Disconnected?.Invoke(); }
+            };
+            step = "pairing";
+            await EnsurePairedAsync(dev).ConfigureAwait(false);
+            // The app calls requestConnectionPriority(HIGH) after connecting; the Windows 11 equivalent is the
+            // throughput-optimised connection interval, which keeps LED/poll writes from queueing.
+            try
+            {
+                if (Windows.Foundation.Metadata.ApiInformation.IsMethodPresent("Windows.Devices.Bluetooth.BluetoothLEDevice", "RequestPreferredConnectionParameters"))
+                {
+                    var r = dev.RequestPreferredConnectionParameters(BluetoothLEPreferredConnectionParameters.ThroughputOptimized);
+                    Log?.Invoke($"connection priority: {r.Status}");
+                }
             }
-        }
-        catch (Exception ex) { Log?.Invoke($"connection priority: {ex.Message}"); }
+            catch (Exception ex) { Log?.Invoke($"connection priority: {ex.Message}"); }
 
-        var svcResult = await dev.GetGattServicesForUuidAsync(BoardUuids.Service, BluetoothCacheMode.Uncached);
-        if (svcResult.Status != GattCommunicationStatus.Success || svcResult.Services.Count == 0)
+            step = "finding the card service";
+            var svcResult = await dev.GetGattServicesForUuidAsync(BoardUuids.Service, BluetoothCacheMode.Uncached);
+            if (svcResult.Status != GattCommunicationStatus.Success || svcResult.Services.Count == 0)
+            {
+                Log?.Invoke($"card service not found ({svcResult.Status})");
+                return false;
+            }
+            GattDeviceService svc = svcResult.Services[0];
+            if (!ReferenceEquals(_device, dev)) return false;   // timed out and dropped meanwhile
+
+            step = "reading characteristics";
+            _reqOp     = await GetChar(svc, BoardUuids.ReqOp);
+            _dataTx    = await GetChar(svc, BoardUuids.DataTx);
+            _opSts     = await GetChar(svc, BoardUuids.OpSts);
+            _btnSts    = await GetChar(svc, BoardUuids.BtnSts);
+            _imdLed    = await GetChar(svc, BoardUuids.ImdLed);
+            _ledBrtSeq = await GetChar(svc, BoardUuids.LedBrtSeq);
+            _ledTime   = await GetChar(svc, BoardUuids.LedTime);
+
+            if (_reqOp == null || _dataTx == null || _opSts == null)
+            {
+                Log?.Invoke("required characteristics missing");
+                return false;
+            }
+
+            step = "subscribing";
+            _dataTx.ValueChanged += OnDataTx;
+            await Subscribe(_dataTx);
+            await Subscribe(_opSts!);
+            if (_btnSts != null) { _btnSts.ValueChanged += OnButton; await Subscribe(_btnSts); }
+
+            foreach (var (n, c) in new[] { ("REQ_OP", _reqOp), ("DATA_TX", _dataTx), ("OP_STS", _opSts), ("BTN_STS", _btnSts), ("IMD_LED", _imdLed), ("LED_BRT_SEQ", _ledBrtSeq), ("LED_TIME", _ledTime) })
+                Trace?.Invoke($"{n}: {(c == null ? "missing" : c.CharacteristicProperties.ToString())}");
+            _opSts.ValueChanged += (_, a) => Trace?.Invoke($"rx OP_STS {Hex(ToBytes(a.CharacteristicValue))}");
+
+            step = "reading device info";
+            try { await LoadDeviceInfoAsync(); }
+            catch (Exception ex) { Log?.Invoke($"device info skipped: {Describe(ex)}"); }   // optional extras
+            if (!ReferenceEquals(_device, dev)) return false;
+            _ready = true;
+            Log?.Invoke($"connected to {dev.Name} (fw {FirmwareVersion ?? "?"})");
+            return true;
+        }
+        catch (Exception ex)
         {
-            Log?.Invoke($"card service not found ({svcResult.Status})");
+            Log?.Invoke($"failed while {step}: {Describe(ex)}");
             return false;
         }
-        GattDeviceService svc = svcResult.Services[0];
-        if (!ReferenceEquals(_device, dev)) return false;   // timed out and dropped meanwhile
-
-        _reqOp     = await GetChar(svc, BoardUuids.ReqOp);
-        _dataTx    = await GetChar(svc, BoardUuids.DataTx);
-        _opSts     = await GetChar(svc, BoardUuids.OpSts);
-        _btnSts    = await GetChar(svc, BoardUuids.BtnSts);
-        _imdLed    = await GetChar(svc, BoardUuids.ImdLed);
-        _ledBrtSeq = await GetChar(svc, BoardUuids.LedBrtSeq);
-        _ledTime   = await GetChar(svc, BoardUuids.LedTime);
-
-        if (_reqOp == null || _dataTx == null || _opSts == null)
-        {
-            Log?.Invoke("required characteristics missing");
-            return false;
-        }
-
-        _dataTx.ValueChanged += OnDataTx;
-        await Subscribe(_dataTx);
-        await Subscribe(_opSts!);
-        if (_btnSts != null) { _btnSts.ValueChanged += OnButton; await Subscribe(_btnSts); }
-
-        foreach (var (n, c) in new[] { ("REQ_OP", _reqOp), ("DATA_TX", _dataTx), ("OP_STS", _opSts), ("BTN_STS", _btnSts), ("IMD_LED", _imdLed), ("LED_BRT_SEQ", _ledBrtSeq), ("LED_TIME", _ledTime) })
-            Trace?.Invoke($"{n}: {(c == null ? "missing" : c.CharacteristicProperties.ToString())}");
-        _opSts.ValueChanged += (_, a) => Trace?.Invoke($"rx OP_STS {Hex(ToBytes(a.CharacteristicValue))}");
-
-        await LoadDeviceInfoAsync();
-        if (!ReferenceEquals(_device, dev)) return false;
-        _ready = true;
-        Log?.Invoke($"connected to {dev.Name} (fw {FirmwareVersion ?? "?"})");
-        return true;
     }
 
     private bool _ready;
@@ -229,6 +261,7 @@ public sealed class DropMixBoard : IAsyncDisposable
             if (r.Status != DevicePairingResultStatus.Paired && r.Status != DevicePairingResultStatus.AlreadyPaired)
                 r = await custom.PairAsync(DevicePairingKinds.ConfirmOnly | DevicePairingKinds.None, DevicePairingProtectionLevel.None);
             Log?.Invoke($"pairing: {r.Status}");
+            if (r.Status == DevicePairingResultStatus.Paired) _justPaired = true;
         }
         finally { custom.PairingRequested -= OnReq; }
     }
