@@ -17,6 +17,7 @@ namespace OpenMix.Board;
 public sealed class DropMixBoard : IAsyncDisposable
 {
     private BluetoothLEDevice? _device;
+    private GattDeviceService? _svc;
     private GattCharacteristic? _reqOp, _dataTx, _opSts, _btnSts, _imdLed, _ledBrtSeq, _ledTime, _battery, _firmware;
 
     private readonly SemaphoreSlim _reqLock = new(1, 1);
@@ -161,6 +162,18 @@ public sealed class DropMixBoard : IAsyncDisposable
         return ok;
     }
 
+    /// <summary>Give Windows time to drop the link after our handles are closed (up to 5 s).</summary>
+    private static async Task WaitForDisconnectAsync(ulong address)
+    {
+        for (int i = 0; i < 10; i++)
+        {
+            await Task.Delay(500).ConfigureAwait(false);
+            using var probe = await BluetoothLEDevice.FromBluetoothAddressAsync(address);
+            if (probe == null || probe.ConnectionStatus == BluetoothConnectionStatus.Disconnected) break;
+        }
+        await Task.Delay(1000).ConfigureAwait(false);
+    }
+
     private static string Describe(Exception ex) =>
         $"{ex.GetType().Name} 0x{ex.HResult:X8}{(string.IsNullOrWhiteSpace(ex.Message) ? "" : " " + ex.Message.Trim())}";
 
@@ -177,9 +190,22 @@ public sealed class DropMixBoard : IAsyncDisposable
     /// remove the pairing, then reopen and pair from scratch, once.</summary>
     private async Task<bool> RepairAndRetryAsync(ulong address)
     {
-        Log?.Invoke("link isn't encrypted; removing the Windows pairing and pairing again");
         try
         {
+            // a) clean reconnect: close every handle so the link drops, then reopen; a bonded link should come
+            //    up encrypted with the stored key from the start.
+            Log?.Invoke("link isn't encrypted; reconnecting cleanly with the saved pairing");
+            await WaitForDisconnectAsync(address).ConfigureAwait(false);
+            var again = await BluetoothLEDevice.FromBluetoothAddressAsync(address);
+            if (again != null)
+            {
+                _securityFailure = false;
+                if (await TryGetReadyAsync(again).ConfigureAwait(false)) return true;
+                if (!_securityFailure) return false;
+            }
+
+            // b) remove the pairing and pair from scratch
+            Log?.Invoke("still not encrypted; removing the Windows pairing and pairing again");
             using (var old = await BluetoothLEDevice.FromBluetoothAddressAsync(address))
             {
                 if (old?.DeviceInformation.Pairing.IsPaired == true)
@@ -199,7 +225,12 @@ public sealed class DropMixBoard : IAsyncDisposable
 
     private void DropDevice(BluetoothLEDevice dev)
     {
-        if (ReferenceEquals(_device, dev)) _device = null;
+        if (ReferenceEquals(_device, dev))
+        {
+            _device = null;
+            try { _svc?.Dispose(); } catch { }   // an open service keeps Windows' GATT session (and link) alive
+            _svc = null;
+        }
         try { dev.Dispose(); } catch { }
     }
 
@@ -237,6 +268,7 @@ public sealed class DropMixBoard : IAsyncDisposable
             }
             GattDeviceService svc = svcResult.Services[0];
             if (!ReferenceEquals(_device, dev)) return false;   // timed out and dropped meanwhile
+            _svc = svc;
 
             step = "reading characteristics";
             _reqOp     = await GetChar(svc, BoardUuids.ReqOp);
@@ -252,6 +284,14 @@ public sealed class DropMixBoard : IAsyncDisposable
                 Log?.Invoke("required characteristics missing");
                 return false;
             }
+
+            // Default (Plain) leaves it to Windows to raise security when the board rejects a request; some
+            // adapters (seen on a Qualcomm QCA9377) never manage that. EncryptionRequired makes Windows
+            // encrypt the link before each operation instead.
+            step = "requesting encryption";
+            foreach (var c in new[] { _reqOp, _dataTx, _opSts, _btnSts, _imdLed, _ledBrtSeq, _ledTime })
+                if (c != null) try { c.ProtectionLevel = GattProtectionLevel.EncryptionRequired; } catch (Exception ex) { Log?.Invoke($"protection level: {Describe(ex)}"); }
+            await LogPairingStateAsync(dev).ConfigureAwait(false);
 
             step = "subscribing";
             _dataTx.ValueChanged += OnDataTx;
@@ -356,13 +396,53 @@ public sealed class DropMixBoard : IAsyncDisposable
                 if (st != GattCommunicationStatus.Success) Log?.Invoke($"subscribe {c.Uuid}: {st}");
                 return;
             }
-            catch (Exception ex) when (IsSecurityError(ex) && attempt < 4)
+            catch (Exception ex) when (IsSecurityError(ex) && attempt < 3)
             {
                 // Right after connecting, Windows may still be bringing up encryption on the link.
                 Log?.Invoke($"subscribe {c.Uuid.ToString()[..8]}: not encrypted yet, retrying ({attempt})");
                 await Task.Delay(750).ConfigureAwait(false);
             }
+            catch (Exception ex) when (IsSecurityError(ex))
+            {
+                Log?.Invoke($"subscribe {c.Uuid.ToString()[..8]}: still not encrypted; writing its config descriptor with encryption required");
+                await SubscribeViaDescriptorAsync(c, kind).ConfigureAwait(false);   // throws if that fails too
+                return;
+            }
         }
+    }
+
+    /// <summary>Write the Client Characteristic Configuration descriptor directly, with the descriptor's own
+    /// ProtectionLevel set to EncryptionRequired so Windows encrypts the link first. If that works, repeat the
+    /// normal subscribe so Windows registers it (the link is encrypted by then).</summary>
+    private async Task SubscribeViaDescriptorAsync(GattCharacteristic c, GattClientCharacteristicConfigurationDescriptorValue kind)
+    {
+        var dr = await c.GetDescriptorsForUuidAsync(GattDescriptorUuids.ClientCharacteristicConfiguration, BluetoothCacheMode.Uncached);
+        if (dr.Status != GattCommunicationStatus.Success || dr.Descriptors.Count == 0)
+            throw new IOException($"config descriptor for {c.Uuid.ToString()[..8]}: {dr.Status}");
+        var d = dr.Descriptors[0];
+        d.ProtectionLevel = GattProtectionLevel.EncryptionRequired;
+        byte[] value = kind == GattClientCharacteristicConfigurationDescriptorValue.Indicate ? new byte[] { 0x02, 0x00 } : new byte[] { 0x01, 0x00 };
+        var wr = await d.WriteValueWithResultAsync(CryptographicBuffer.CreateFromByteArray(value));
+        Log?.Invoke($"descriptor write: {wr.Status}{(wr.ProtocolError is byte pe ? $" (ATT 0x{pe:X2})" : "")}");
+        if (wr.Status != GattCommunicationStatus.Success)
+            throw new IOException($"descriptor write {c.Uuid.ToString()[..8]}: {wr.Status}");
+        try
+        {
+            var st = await c.WriteClientCharacteristicConfigurationDescriptorAsync(kind);
+            Log?.Invoke($"subscribe {c.Uuid.ToString()[..8]} after encrypting: {st}");
+        }
+        catch (Exception ex) { Log?.Invoke($"subscribe {c.Uuid.ToString()[..8]} after encrypting: {Describe(ex)} (keeping the direct descriptor write)"); }
+    }
+
+    /// <summary>What Windows thinks of the bond: paired or not, and at what protection level.</summary>
+    private async Task LogPairingStateAsync(BluetoothLEDevice dev)
+    {
+        try
+        {
+            var info = await DeviceInformation.CreateFromIdAsync(dev.DeviceId);
+            Log?.Invoke($"bond: paired={info.Pairing.IsPaired}, protection={info.Pairing.ProtectionLevel}, address={dev.BluetoothAddress:X12} ({dev.BluetoothAddressType})");
+        }
+        catch (Exception ex) { Log?.Invoke($"bond state: {Describe(ex)}"); }
     }
 
     private async Task LoadDeviceInfoAsync()
@@ -524,6 +604,7 @@ public sealed class DropMixBoard : IAsyncDisposable
         {
             if (_dataTx != null) _dataTx.ValueChanged -= OnDataTx;
             if (_btnSts != null) _btnSts.ValueChanged -= OnButton;
+            _svc?.Dispose();
             _device?.Dispose();
         }
         catch { /* ignore */ }
