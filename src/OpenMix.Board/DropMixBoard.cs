@@ -393,7 +393,8 @@ public sealed class DropMixBoard : IAsyncDisposable
             try
             {
                 var st = await c.WriteClientCharacteristicConfigurationDescriptorAsync(kind);
-                if (st != GattCommunicationStatus.Success) Log?.Invoke($"subscribe {c.Uuid}: {st}");
+                if (st != GattCommunicationStatus.Success)
+                    throw new IOException($"subscribe {c.Uuid.ToString()[..8]}: {st}");   // without it no card data arrives
                 return;
             }
             catch (Exception ex) when (IsSecurityError(ex) && attempt < 3)
