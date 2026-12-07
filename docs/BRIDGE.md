@@ -45,3 +45,24 @@ board  ←Bluetooth→  phone (bridge.html in Bluefy / Chrome)  ←WebSocket ove
 - `wwwroot/bridge.html` + `bridge.js`: Web Bluetooth connect, one GATT operation at a time, light writes
   coalesced to the latest frame, automatic reconnect to the board and to OpenMix.
 - `?pc=host:port` on the bridge URL points it at another OpenMix server.
+
+## iPad mode (`--ipad`): board, game screen and sound all on the iPad
+
+`dotnet run -- --ipad` runs OpenMix headless (no window, no PC speakers) and serves `/play.html`, one page that:
+
+- connects the board (the same bridge as `bridge.html`),
+- shows the game screen full-screen (the host's `table.html`, with host controls), and
+- plays the mix, streamed from OpenMix over `/audio/ws` (16-bit stereo, 24 kHz, ≈100 kB/s).
+
+Open `https://your-pc.tailXXXX.ts.net/play.html` in Bluefy and tap **Start** (this one tap opens the board picker
+and turns the sound on; iOS only starts audio from a tap). The status pill in the corner opens the connection
+details, volume and log. To play on a TV, mirror the iPad (Control Center → Screen Mirroring), e.g. to a Roku
+with AirPlay turned on.
+
+- Sound arrives ≈0.1–0.2 s after OpenMix makes it (a small buffer smooths out Wi-Fi hiccups and keeps the PC's and
+  iPad's clocks in step); OpenMix delays the board lights and meters by 0.3 s to match.
+- Host controls over Tailscale: in `--ipad` mode, requests that Tailscale Serve forwards (they arrive from this PC)
+  with an `https://*.ts.net` origin count as this PC's own, and the page gets the run's token from `/api/host-token`
+  (loopback, `localhost`/`*.ts.net` Host, same-origin only). Without `--ipad` nothing changes.
+- The log is always written to `data/logs/openmix.log` in the content folder, and also to the console when there
+  is one.

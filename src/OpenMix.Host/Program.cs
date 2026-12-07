@@ -4,6 +4,7 @@
 //
 //   dotnet run --project src/OpenMix.Host -- [--port 5080] [--board] [--bridge] [--no-audio] [--hand 5]
 //   --bridge: reach the board through a phone running /bridge.html instead of this PC's Bluetooth
+//   --ipad:   the iPad runs it all from /play.html: the board (bridge), the game screen and the sound (streamed)
 //                                            [--grace 15] [--content <dir>]
 using System.Net;
 using System.Net.NetworkInformation;
@@ -25,12 +26,13 @@ if (foundRoot == null)
     return;
 }
 string root = foundRoot;
-if (!opt.NoWindow)
 {
-    // app mode has no console window: keep the log in data/logs (overwritten each launch)
+    // keep the log in data/logs (overwritten each launch). App mode has no console window, so the log is all there
+    // is; with --no-window/--ipad it also goes to the console, when there is one.
     var logDir = Path.Combine(root, "data", "logs"); Directory.CreateDirectory(logDir);
-    var log = new StreamWriter(Path.Combine(logDir, "openmix.log"), append: false) { AutoFlush = true };
-    Console.SetOut(log); Console.SetError(log);
+    var log = TextWriter.Synchronized(new StreamWriter(Path.Combine(logDir, "openmix.log"), append: false) { AutoFlush = true });
+    var outW = opt.NoWindow ? new TeeWriter(Console.Out, log) : log;
+    Console.SetOut(outW); Console.SetError(outW);
 }
 try { var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, opt.Port); probe.Start(); probe.Stop(); }
 catch (System.Net.Sockets.SocketException)
@@ -76,6 +78,7 @@ string TeamDeck(string side)
 }
 MixEngine? mix = null;
 MixPlayer? player = null;
+AudioStream? audioStream = null;
 MixDirector? director = null;
 double[]? mixVolumesBefore = null;                  // studio levels saved while a mix plays back
 VuMeters? vu = null;
@@ -85,8 +88,18 @@ if (!opt.NoAudio && GameTables.Audio == null)
 else if (!opt.NoAudio)
 {
     mix = new MixEngine(24000);
-    try { player = new MixPlayer(mix); player.Start(); Console.WriteLine("audio: playing on default output"); }
-    catch (Exception ex) { Console.WriteLine($"audio: no output device ({ex.Message}) — mix still tracked"); }
+    if (opt.StreamAudio)
+    {   // the iPad page plays the mix; its buffer + Wi-Fi put the sound ≈0.3 s behind, so lights/meters wait that long too
+        audioStream = new AudioStream(mix.Read, mix.SampleRate);
+        mix.OutputLatency = 0.3;
+        audioStream.Start(CancellationToken.None);
+        Console.WriteLine("audio: streaming to the iPad page (play.html) instead of this PC's speakers");
+    }
+    else
+    {
+        try { player = new MixPlayer(mix); player.Start(); Console.WriteLine("audio: playing on default output"); }
+        catch (Exception ex) { Console.WriteLine($"audio: no output device ({ex.Message}) — mix still tracked"); }
+    }
     director = new MixDirector(mix, audioDir);
     vu = new VuMeters(mix); vu.Start(CancellationToken.None);
     var clockMix = mix;
@@ -318,7 +331,11 @@ builder.Services.ConfigureHttpJsonOptions(o =>
 });
 var app = builder.Build();
 HostGuard.Use(app, allowPhoneRoutes: true);
+if (opt.Bridge || audioStream != null) app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(10) });
 if (opt.Bridge) BoardBridge.Map(app);
+audioStream?.Map(app);
+HostGuard.RemoteHost = opt.RemoteHost;
+if (opt.RemoteHost) HostGuard.MapTokenEndpoint(app);
 app.UseDefaultFiles();
 app.UseStaticFiles(new StaticFileOptions { OnPrepareResponse = c => c.Context.Response.Headers.CacheControl = "no-cache" });  // phones always revalidate after an update
 
@@ -1028,7 +1045,13 @@ foreach (var ip in LanAddresses()) Console.WriteLine($"   http://{ip}:{opt.Port}
 Console.WriteLine($"   (this PC: http://localhost:{opt.Port}/)");
 if (opt.NoWindow) Console.WriteLine($"Table (host controls): {HostGuard.WindowUrl($"http://localhost:{opt.Port}/table.html")}");
 Console.WriteLine("If phones can't reach it, allow OpenMix through Windows Firewall (Private networks).");
-if (opt.Bridge)
+if (opt.RemoteHost)
+{
+    Console.WriteLine();
+    Console.WriteLine("iPad: open this PC's Tailscale HTTPS address + /play.html in Bluefy, then tap Start");
+    Console.WriteLine($"   (set it up once with:  tailscale serve --bg {opt.Port}  — then use the https://…ts.net address it prints)");
+}
+else if (opt.Bridge)
 {
     Console.WriteLine();
     Console.WriteLine("Board bridge: on the iPhone/iPad, open this PC's Tailscale HTTPS address + /bridge.html in Bluefy");
@@ -1158,7 +1181,7 @@ sealed class BoardStatus
 
 sealed class Options
 {
-    public int Port = 5080; public bool Board; public bool NoBoard; public bool BoardTrace; public bool NoAudio; public bool NoWindow; public bool BoardSim; public bool NoGate; public bool Bridge; public int Hand = 5;
+    public int Port = 5080; public bool Board; public bool NoBoard; public bool BoardTrace; public bool NoAudio; public bool NoWindow; public bool BoardSim; public bool NoGate; public bool Bridge; public bool StreamAudio; public bool RemoteHost; public int Hand = 5;
     public double GraceSeconds = 15; public string? Root; public string Mode = "freestyle";
     public static Options Parse(string[] a)
     {
@@ -1171,6 +1194,8 @@ sealed class Options
                 case "--no-board": o.NoBoard = true; break;
                 case "--board-trace": o.Board = true; o.BoardTrace = true; break;
                 case "--bridge": o.Board = true; o.Bridge = true; break;   // the board through a phone (bridge.html)
+                case "--stream-audio": o.StreamAudio = true; break;        // the mix to /audio/ws instead of the speakers
+                case "--ipad": o.Board = o.Bridge = o.StreamAudio = o.RemoteHost = true; o.NoWindow = true; break;   // play.html on the iPad does it all
                 case "--no-audio": o.NoAudio = true; break;
                 case "--no-window": o.NoWindow = true; break;
 #if DEBUG
@@ -1227,4 +1252,16 @@ static class Views
         (s.Hand ?? Array.Empty<Card>()).Select(Of).ToArray(),
         s.Players.Select(p => new PlayerV(p.Name, p.Status.ToString(), p.HandCount, p.Team.ToString())).ToArray(),
         s.DeckCount, s.Mode, MixState(), BoardState(), BadgeState(), WalkState(), GateState());
+}
+
+/// <summary>Writes to two writers (the console and the log file).</summary>
+sealed class TeeWriter : TextWriter
+{
+    readonly TextWriter _a, _b;
+    public TeeWriter(TextWriter a, TextWriter b) { _a = a; _b = b; }
+    public override System.Text.Encoding Encoding => _a.Encoding;
+    public override void Write(char value) { lock (this) { try { _a.Write(value); } catch { } _b.Write(value); } }
+    public override void Write(string? value) { lock (this) { try { _a.Write(value); } catch { } _b.Write(value); } }
+    public override void WriteLine(string? value) { lock (this) { try { _a.WriteLine(value); } catch { } _b.WriteLine(value); } }
+    public override void Flush() { try { _a.Flush(); } catch { } _b.Flush(); }
 }

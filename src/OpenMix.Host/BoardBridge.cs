@@ -21,7 +21,7 @@ static class BoardBridge
 
     /// <summary>Same site as the request (Tailscale Serve may pass the original host as X-Forwarded-Host), or a
     /// Tailscale HTTPS name of this tailnet.</summary>
-    static bool OriginAllowed(string origin, HttpRequest req)
+    public static bool OriginAllowed(string origin, HttpRequest req)
     {
         if (!Uri.TryCreate(origin, UriKind.Absolute, out var o)) return false;
         string fwd = req.Headers["X-Forwarded-Host"].ToString();
@@ -33,7 +33,6 @@ static class BoardBridge
 
     public static void Map(WebApplication app)
     {
-        app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(10) });
         app.Map("/bridge/ws", async ctx =>
         {
             if (!ctx.WebSockets.IsWebSocketRequest) { ctx.Response.StatusCode = StatusCodes.Status400BadRequest; return; }
