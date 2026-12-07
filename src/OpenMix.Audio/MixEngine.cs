@@ -551,7 +551,14 @@ public sealed class MixEngine
                         if (rel >= _tr.EndBeat)
                         {   // transition end: the whole mix restarts from bar 1 in the new key/tempo
                             _trActive = false; _tr = null; _beat = 0; b = 0; _playBpm = _tBpm;
-                            if (_pendingReady) SwapPending(true); else { _muteUntilSwap = true; partsOn = false; }
+                            if (_pendingReady) SwapPending(true);
+                            else if (_voices.Values.Where(v => v.Loop != null).All(v => v.At == (_tBpm, _tKey, _tMinor)))
+                            {   // nothing to swap: every playing part is already at the target (a Wild into a mix it
+                                // already matches, e.g. moving the card that set the mix). Muting here waited for a
+                                // swap that never came, silencing the whole mix.
+                                (_renderedBpm, _rKey, _rMinor) = (_tBpm, _tKey, _tMinor);
+                            }
+                            else { _muteUntilSwap = true; partsOn = false; }
                             foreach (var v in _voices.Values) if (v.Loop != null) v.StartBeat = 0;
                             fpb = SampleRate * 60.0 / _renderedBpm;
                         }
