@@ -7,8 +7,7 @@
   const SVC = U('0001');
   const CH = { reqOp: U('0002'), dataTx: U('0003'), opSts: U('0004'), btnSts: U('0005'),
                imdLed: U('0006'), ledBrtSeq: U('0007'), ledTime: U('0008') };
-  const BATT_SVC = '0000180f-0000-1000-8000-00805f9b34fb', BATT = '00002a19-0000-1000-8000-00805f9b34fb';
-  const DIS_SVC = '0000180a-0000-1000-8000-00805f9b34fb', FW = '00002a26-0000-1000-8000-00805f9b34fb';
+  const BATT = '00002a19-0000-1000-8000-00805f9b34fb';   // OpenMix names it by full UUID; looked up by name below
   const REQUIRED = [CH.reqOp, CH.dataTx, CH.opSts];
   const NOTIFY = [CH.dataTx, CH.opSts, CH.btnSts];
   const COALESCE = new Set([CH.imdLed, CH.ledBrtSeq]);   // light frames: only the newest queued one matters
@@ -17,6 +16,10 @@
   const hex = v => { const b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength); let s = ''; for (const x of b) s += x.toString(16).padStart(2, '0'); return s.toUpperCase(); };
   const unhex = s => { const out = new Uint8Array((s || '').length / 2); for (let i = 0; i < out.length; i++) out[i] = parseInt(s.substr(i * 2, 2), 16); return out; };
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // Bluefy sometimes rejects with a bare number or an object without a message
+  const describe = e => e == null ? 'unknown error'
+    : typeof e !== 'object' ? `Bluetooth error ${e}`
+    : [e.name, e.message].filter(Boolean).join(': ') || JSON.stringify(e);
 
   /** deps: { bluetooth, WebSocket, wsUrl, onState(state), log(text) } */
   function create(deps) {
@@ -34,18 +37,22 @@
       if (!deps.bluetooth) throw new Error('This browser has no Web Bluetooth. Open the page in Bluefy.');
       update({ board: 'choosing', error: null });
       try {
+        // Same request Dropboard makes: Bluefy rejects a service-UUID filter and long UUIDs for standard services.
         device = await deps.bluetooth.requestDevice({
-          filters: [{ namePrefix: 'DropMix' }, { services: [SVC] }],
-          optionalServices: [SVC, BATT_SVC, DIS_SVC],
+          filters: [{ namePrefix: 'DropMix' }],
+          optionalServices: [SVC, 'battery_service', 'device_information'],
         });
-      } catch (e) { update({ board: 'off', error: e.message || String(e) }); throw e; }
+      } catch (e) {
+        const msg = e && e.name === 'NotFoundError' ? 'No board chosen.' : describe(e);
+        update({ board: 'off', error: msg }); throw e;
+      }
       device.addEventListener('gattserverdisconnected', onBoardLost);
       wantBoard = true;
       try { await openBoard(); }
       catch (e) {
         wantBoard = false;
         try { device.gatt.connected && device.gatt.disconnect(); } catch (x) { /* gone */ }
-        update({ board: 'off', error: e.message || String(e) });
+        update({ board: 'off', error: describe(e) });
         throw e;
       }
     }
@@ -59,10 +66,10 @@
         try { chars.set(u, await svc.getCharacteristic(u)); } catch (e) { log(`board has no ${short(u)}`); }
       }
       for (const u of REQUIRED) if (!chars.has(u)) throw new Error(`board is missing ${short(u)}`);
-      try { const b = await server.getPrimaryService(BATT_SVC); chars.set(BATT, await b.getCharacteristic(BATT)); }
+      try { const b = await server.getPrimaryService('battery_service'); chars.set(BATT, await b.getCharacteristic('battery_level')); }
       catch (e) { log('no battery service'); }
       let fw = null;
-      try { const d = await server.getPrimaryService(DIS_SVC); const c = await d.getCharacteristic(FW); fw = new TextDecoder().decode(await c.readValue()).replace(/\0+$/, ''); }
+      try { const d = await server.getPrimaryService('device_information'); const c = await d.getCharacteristic('firmware_revision_string'); fw = new TextDecoder().decode(await c.readValue()).replace(/\0+$/, ''); }
       catch (e) { /* optional */ }
       for (const u of NOTIFY) {
         const c = chars.get(u);
@@ -91,7 +98,7 @@
       for (let i = 0; i < 20 && wantBoard; i++) {
         await sleep(i === 0 ? 500 : 2500);
         try { await openBoard(); reconnecting = false; return; }
-        catch (e) { log(`reconnect ${i + 1}: ${e.message || e}`); }
+        catch (e) { log(`reconnect ${i + 1}: ${describe(e)}`); }
       }
       reconnecting = false;
       update({ board: 'off', error: 'Lost the board. Tap Connect board to try again.' });
@@ -157,7 +164,7 @@
             const d = await run(j);
             send(d == null ? { t: 'ok', id: j.id } : { t: 'ok', id: j.id, d });
           } catch (e) {
-            send({ t: 'err', id: j.id, e: (e && e.message) || String(e) });
+            send({ t: 'err', id: j.id, e: describe(e) });
           }
         }
       } finally { busy = false; }
@@ -169,10 +176,7 @@
       if (j.t === 'r') return hex(await c.readValue());
       const buf = unhex(j.d);
       st.writes++;
-      if (c.properties && c.properties.write === false && c.properties.writeWithoutResponse) {
-        if (c.writeValueWithoutResponse) await c.writeValueWithoutResponse(buf); else await c.writeValue(buf);
-      } else if (c.writeValueWithResponse) await c.writeValueWithResponse(buf);
-      else await c.writeValue(buf);
+      if (c.writeValueWithResponse) await c.writeValueWithResponse(buf); else await c.writeValue(buf);   // as Dropboard does
       return null;
     }
 

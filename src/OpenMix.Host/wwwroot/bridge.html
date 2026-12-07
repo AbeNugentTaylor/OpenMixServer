@@ -106,7 +106,7 @@
       ? 'Open this page over https (your PC\'s Tailscale address), not http.'
       : 'This browser can\'t use Bluetooth. On iPhone or iPad, open this page in Bluefy.';
   }
-  $('connect').onclick = () => bridge.connectBoard().catch(e => log('connect: ' + (e.message || e)));
+  $('connect').onclick = () => bridge.connectBoard().catch(e => log('connect: ' + (e && typeof e === 'object' ? [e.name, e.message].filter(Boolean).join(': ') : 'Bluetooth error ' + e)));
   $('stop').onclick = () => bridge.disconnect();
   document.addEventListener('visibilitychange', () => { if (!document.hidden) render(bridge.state()); });
   log('OpenMix address: ' + wsUrl);
