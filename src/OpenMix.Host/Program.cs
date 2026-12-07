@@ -2,7 +2,8 @@
 // the phone web app on the local network. Game content is imported from the user's own copy of the game
 // (see OpenMix.Importer) into %LOCALAPPDATA%\OpenMix\content, or passed with --content.
 //
-//   dotnet run --project src/OpenMix.Host -- [--port 5080] [--board] [--no-audio] [--hand 5]
+//   dotnet run --project src/OpenMix.Host -- [--port 5080] [--board] [--bridge] [--no-audio] [--hand 5]
+//   --bridge: reach the board through a phone running /bridge.html instead of this PC's Bluetooth
 //                                            [--grace 15] [--content <dir>]
 using System.Net;
 using System.Net.NetworkInformation;
@@ -249,7 +250,17 @@ if (opt.Board)
             board.OutOfRange += rssi => { if (boardStatus.State != "outofrange") { boardStatus.State = "outofrange"; table.Touch(); Console.WriteLine($"board: heard at {rssi} dBm — too far (threshold {board.RssiThreshold})"); } };
             boardStatus.State = "scanning"; table.Touch();
             bool ok;
-            try { ok = await board.ConnectAsync(TimeSpan.FromSeconds(15)); }
+            try
+            {
+                if (opt.Bridge)
+                {   // wait for a phone running bridge.html to connect the board
+                    Console.WriteLine("board: waiting for the phone bridge (open /bridge.html on the phone)");
+                    var link = await BoardBridge.NextAsync(boardCts.Token);
+                    ok = await board.ConnectViaLinkAsync(link);
+                }
+                else ok = await board.ConnectAsync(TimeSpan.FromSeconds(15));
+            }
+            catch (OperationCanceledException) { break; }
             catch (Exception ex) { Console.WriteLine($"board: connect failed: {ex.Message}"); ok = false; }
             if (!ok)
             {   // BoardConnectPanel: Failed ("ERROR CONNECTING… TAP TO RETRY") keeps showing until a retry; out of range likewise
@@ -307,6 +318,7 @@ builder.Services.ConfigureHttpJsonOptions(o =>
 });
 var app = builder.Build();
 HostGuard.Use(app, allowPhoneRoutes: true);
+if (opt.Bridge) BoardBridge.Map(app);
 app.UseDefaultFiles();
 app.UseStaticFiles(new StaticFileOptions { OnPrepareResponse = c => c.Context.Response.Headers.CacheControl = "no-cache" });  // phones always revalidate after an update
 
@@ -1016,6 +1028,12 @@ foreach (var ip in LanAddresses()) Console.WriteLine($"   http://{ip}:{opt.Port}
 Console.WriteLine($"   (this PC: http://localhost:{opt.Port}/)");
 if (opt.NoWindow) Console.WriteLine($"Table (host controls): {HostGuard.WindowUrl($"http://localhost:{opt.Port}/table.html")}");
 Console.WriteLine("If phones can't reach it, allow OpenMix through Windows Firewall (Private networks).");
+if (opt.Bridge)
+{
+    Console.WriteLine();
+    Console.WriteLine("Board bridge: on the iPhone/iPad, open this PC's Tailscale HTTPS address + /bridge.html in Bluefy");
+    Console.WriteLine($"   (set it up once with:  tailscale serve --bg {opt.Port}  — then use the https://…ts.net address it prints)");
+}
 Console.WriteLine();
 
 app.Lifetime.ApplicationStopping.Register(() => { boardCts.Cancel(); player?.Dispose(); });
@@ -1140,7 +1158,7 @@ sealed class BoardStatus
 
 sealed class Options
 {
-    public int Port = 5080; public bool Board; public bool NoBoard; public bool BoardTrace; public bool NoAudio; public bool NoWindow; public bool BoardSim; public bool NoGate; public int Hand = 5;
+    public int Port = 5080; public bool Board; public bool NoBoard; public bool BoardTrace; public bool NoAudio; public bool NoWindow; public bool BoardSim; public bool NoGate; public bool Bridge; public int Hand = 5;
     public double GraceSeconds = 15; public string? Root; public string Mode = "freestyle";
     public static Options Parse(string[] a)
     {
@@ -1152,6 +1170,7 @@ sealed class Options
                 case "--board": o.Board = true; break;
                 case "--no-board": o.NoBoard = true; break;
                 case "--board-trace": o.Board = true; o.BoardTrace = true; break;
+                case "--bridge": o.Board = true; o.Bridge = true; break;   // the board through a phone (bridge.html)
                 case "--no-audio": o.NoAudio = true; break;
                 case "--no-window": o.NoWindow = true; break;
 #if DEBUG

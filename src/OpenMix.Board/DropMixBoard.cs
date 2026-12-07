@@ -18,6 +18,8 @@ public sealed class DropMixBoard : IAsyncDisposable
 {
     private BluetoothLEDevice? _device;
     private GattDeviceService? _svc;
+    /// <summary>Set when the board is reached through a bridge (a phone) instead of this PC's radio.</summary>
+    private IBoardLink? _link;
     private GattCharacteristic? _reqOp, _dataTx, _opSts, _btnSts, _imdLed, _ledBrtSeq, _ledTime, _battery, _firmware;
 
     private readonly SemaphoreSlim _reqLock = new(1, 1);
@@ -53,10 +55,10 @@ public sealed class DropMixBoard : IAsyncDisposable
     public Action<string>? Trace { get; set; }
     /// <summary>Raised when the BLE link drops after a successful connect.</summary>
     public event Action? Disconnected;
-    public string? DeviceName => _device?.Name;
+    public string? DeviceName => _link?.Name ?? _device?.Name;
 
     public string? FirmwareVersion { get; private set; }
-    public bool IsConnected => _device?.ConnectionStatus == BluetoothConnectionStatus.Connected;
+    public bool IsConnected => _link != null ? _link.IsConnected : _device?.ConnectionStatus == BluetoothConnectionStatus.Connected;
 
     // ---- connection ------------------------------------------------------------
 
@@ -119,6 +121,26 @@ public sealed class DropMixBoard : IAsyncDisposable
         ConnectFailed = !ok;
         return ok;
     }
+    /// <summary>Use a board reached through a bridge (see <see cref="IBoardLink"/>); the bridge has already
+    /// connected and subscribed. Everything after this (polling, lights, battery) works as with a local board.</summary>
+    public Task<bool> ConnectViaLinkAsync(IBoardLink link)
+    {
+        _link = link;
+        link.Received += OnLinkReceived;
+        link.Closed += () => { if (_ready) { _ready = false; Disconnected?.Invoke(); } };
+        FirmwareVersion = link.Firmware;
+        _ready = link.IsConnected;
+        Log?.Invoke(_ready ? $"connected to {link.Name} through the phone bridge (fw {FirmwareVersion ?? "?"})" : "bridge closed before it was ready");
+        return Task.FromResult(_ready);
+    }
+
+    private void OnLinkReceived(Guid c, byte[] data)
+    {
+        if (c == BoardUuids.DataTx) HandleDataTx(data);
+        else if (c == BoardUuids.BtnSts) HandleButton(data);
+        else if (c == BoardUuids.OpSts) Trace?.Invoke($"rx OP_STS {Hex(data)}");
+    }
+
     /// <summary>The last attempt found a board but couldn't get it ready (the panel's "ERROR CONNECTING").</summary>
     public bool ConnectFailed { get; private set; }
 
@@ -467,23 +489,25 @@ public sealed class DropMixBoard : IAsyncDisposable
 
     // ---- request / response ----------------------------------------------------
 
-    private void OnDataTx(GattCharacteristic sender, GattValueChangedEventArgs args)
+    private void OnDataTx(GattCharacteristic sender, GattValueChangedEventArgs args) => HandleDataTx(ToBytes(args.CharacteristicValue));
+
+    private void HandleDataTx(byte[] raw)
     {
-        byte[] raw = ToBytes(args.CharacteristicValue);
         Trace?.Invoke($"rx DATA_TX {Hex(raw)}");
         BoardProtocol.Frame? frame = _reassembler.Feed(raw);
         if (_reassembler.NeedsContinue)
         {
             // pull the next fragment
-            WriteAsync(_opSts!, BoardProtocol.ContinueCommand.ToArray()).ContinueWith(t => Log?.Invoke($"continue failed: {t.Exception?.InnerException?.Message}"), TaskContinuationOptions.OnlyOnFaulted);
+            WriteCharAsync(BoardUuids.OpSts, _opSts, BoardProtocol.ContinueCommand.ToArray()).ContinueWith(t => Log?.Invoke($"continue failed: {t.Exception?.InnerException?.Message}"), TaskContinuationOptions.OnlyOnFaulted);
             return;
         }
         if (frame is { } f) _pending?.TrySetResult(f);
     }
 
-    private void OnButton(GattCharacteristic sender, GattValueChangedEventArgs args)
+    private void OnButton(GattCharacteristic sender, GattValueChangedEventArgs args) => HandleButton(ToBytes(args.CharacteristicValue));
+
+    private void HandleButton(byte[] b)
     {
-        byte[] b = ToBytes(args.CharacteristicValue);
         Trace?.Invoke($"rx BTN_STS {Hex(b)}");
         if (b.Length > 0 && Enum.IsDefined(typeof(BoardButton), (int)b[0]))
             ButtonPressed?.Invoke((BoardButton)b[0]);
@@ -496,7 +520,7 @@ public sealed class DropMixBoard : IAsyncDisposable
         try
         {
             _pending = new TaskCompletionSource<BoardProtocol.Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
-            await WriteAsync(_reqOp!, request).ConfigureAwait(false);
+            await WriteCharAsync(BoardUuids.ReqOp, _reqOp, request).ConfigureAwait(false);
             var done = await Task.WhenAny(_pending.Task, Task.Delay(timeout ?? TimeSpan.FromSeconds(2)))
                                  .ConfigureAwait(false);
             if (done != _pending.Task) throw new TimeoutException($"no response to op 0x{request[0]:X2}");
@@ -556,22 +580,31 @@ public sealed class DropMixBoard : IAsyncDisposable
     }
 
     public Task SetLedsAsync(IReadOnlyList<LedColor> leds10) =>
-        WriteAsync(_imdLed!, BoardProtocol.EncodeImmediateLeds(leds10));
+        WriteCharAsync(BoardUuids.ImdLed, _imdLed, BoardProtocol.EncodeImmediateLeds(leds10));
 
     /// <summary>IMD_LED with 20 pre-encoded bytes (see <see cref="BoardLeds"/>).</summary>
-    public Task SetLedsRawAsync(byte[] bytes20) => _imdLed != null ? WriteAsync(_imdLed, bytes20) : Task.CompletedTask;
+    public Task SetLedsRawAsync(byte[] bytes20) => WriteCharAsync(BoardUuids.ImdLed, _imdLed, bytes20, optional: true);
 
     /// <summary>LED_BRT_SEQ with 20 pre-encoded bytes (5 slots × 8 nibbles).</summary>
-    public Task SetBrightnessRawAsync(byte[] bytes20) => _ledBrtSeq != null ? WriteAsync(_ledBrtSeq, bytes20) : Task.CompletedTask;
+    public Task SetBrightnessRawAsync(byte[] bytes20) => WriteCharAsync(BoardUuids.LedBrtSeq, _ledBrtSeq, bytes20, optional: true);
 
     public Task SetBrightnessSequenceAsync(float[][] perSlot8) =>
-        WriteAsync(_ledBrtSeq!, BoardProtocol.EncodeBrightnessSeq(perSlot8));
+        WriteCharAsync(BoardUuids.LedBrtSeq, _ledBrtSeq, BoardProtocol.EncodeBrightnessSeq(perSlot8));
 
     public Task SetLedStepTimeAsync(byte value = 0x14) =>
-        _ledTime != null ? WriteAsync(_ledTime, BoardProtocol.LedTime(value)) : Task.CompletedTask;
+        WriteCharAsync(BoardUuids.LedTime, _ledTime, BoardProtocol.LedTime(value), optional: true);
 
     public async Task<int> ReadBatteryPercentAsync()
     {
+        if (_link != null)
+        {
+            byte[] b;
+            try { b = await _link.ReadAsync(BoardUuids.BatteryLevel).ConfigureAwait(false); }
+            catch (Exception ex) { Trace?.Invoke($"battery: {ex.Message}"); return -1; }
+            if (b.Length == 0) return -1;
+            BatteryLevelChanged?.Invoke(b[0]);
+            return b[0];
+        }
         if (_battery == null) return -1;
         var rd = await _battery.ReadValueAsync(BluetoothCacheMode.Uncached);
         if (rd.Status != GattCommunicationStatus.Success || rd.Value.Length == 0) return -1;
@@ -581,6 +614,19 @@ public sealed class DropMixBoard : IAsyncDisposable
     }
 
     // ---- buffer helpers --------------------------------------------------------
+
+    /// <summary>Write through the bridge when there is one, else to the local characteristic. Optional
+    /// characteristics the board doesn't have are skipped (lights); required ones throw.</summary>
+    private Task WriteCharAsync(Guid uuid, GattCharacteristic? c, byte[] data, bool optional = false)
+    {
+        if (_link != null)
+        {
+            Trace?.Invoke($"tx {uuid.ToString()[..8]} {Hex(data)} (bridge)");
+            return _link.WriteAsync(uuid, data);
+        }
+        if (c != null) return WriteAsync(c, data);
+        return optional ? Task.CompletedTask : Task.FromException(new IOException($"write {uuid.ToString()[..8]}: characteristic missing"));
+    }
 
     private async Task WriteAsync(GattCharacteristic c, byte[] data)
     {
@@ -605,10 +651,10 @@ public sealed class DropMixBoard : IAsyncDisposable
         {
             if (_dataTx != null) _dataTx.ValueChanged -= OnDataTx;
             if (_btnSts != null) _btnSts.ValueChanged -= OnButton;
+            if (_link != null) { _link.Received -= OnLinkReceived; await _link.DisposeAsync(); }
             _svc?.Dispose();
             _device?.Dispose();
         }
         catch { /* ignore */ }
-        await Task.CompletedTask;
     }
 }

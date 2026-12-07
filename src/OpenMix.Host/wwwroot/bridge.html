@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>OpenMix board bridge</title>
+<style>
+  :root { color-scheme: dark; --ok: #3ddc84; --wait: #f5c542; --bad: #ff5d5d; --dim: #9aa0a6; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: #0b0b0f; color: #f2f2f2;
+         font: 17px/1.45 -apple-system, system-ui, "Segoe UI", sans-serif;
+         padding: max(20px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); }
+  main { max-width: 520px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 4px 0 2px; }
+  .sub { color: var(--dim); margin: 0 0 20px; font-size: 15px; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 14px 16px; background: #16161d; border-radius: 14px; margin-bottom: 10px; }
+  .dot { width: 14px; height: 14px; border-radius: 50%; background: #444; flex: none; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+  .dot.wait { background: var(--wait); }
+  .dot.bad { background: var(--bad); }
+  .row b { display: block; font-size: 16px; }
+  .row span { color: var(--dim); font-size: 14px; }
+  button { width: 100%; padding: 16px; margin-top: 10px; border: 0; border-radius: 14px; font: 600 18px/1 inherit; font-family: inherit;
+           background: #f2f2f2; color: #0b0b0f; }
+  button.secondary { background: #24242e; color: #f2f2f2; font-weight: 500; }
+  button:disabled { opacity: .45; }
+  .err { color: var(--bad); margin: 12px 2px 0; font-size: 15px; min-height: 1em; }
+  .stats { color: var(--dim); font-size: 13px; margin: 14px 2px 6px; font-variant-numeric: tabular-nums; }
+  details { margin-top: 18px; color: var(--dim); font-size: 14px; }
+  summary { cursor: pointer; }
+  pre { white-space: pre-wrap; word-break: break-word; font: 12px/1.4 ui-monospace, Menlo, monospace; background: #111117;
+        padding: 10px; border-radius: 10px; max-height: 40vh; overflow: auto; color: #c9c9d1; }
+  ol { padding-left: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Board bridge</h1>
+  <p class="sub">This phone connects to the DropMix board and passes everything to OpenMix on your PC.</p>
+
+  <div class="row"><div class="dot" id="boardDot"></div><div><b id="boardText">Board: not connected</b><span id="boardSub">Turn the board on, then tap Connect board.</span></div></div>
+  <div class="row"><div class="dot" id="pcDot"></div><div><b id="pcText">OpenMix: waiting for the board</b><span id="pcSub"></span></div></div>
+
+  <button id="connect">Connect board</button>
+  <button id="stop" class="secondary" hidden>Disconnect</button>
+  <p class="err" id="err"></p>
+  <p class="stats" id="stats"></p>
+
+  <details>
+    <summary>Tips</summary>
+    <ol>
+      <li>Keep this page open with the screen on while you play. iOS pauses pages in the background.</li>
+      <li>Start OpenMix on the PC with <code>--bridge</code> first.</li>
+      <li>The board takes one connection at a time. Close Dropboard and other DropMix apps first.</li>
+      <li>The first time, iOS may ask to pair with the board. Tap Pair.</li>
+    </ol>
+  </details>
+  <details>
+    <summary>Log</summary>
+    <pre id="log"></pre>
+  </details>
+</main>
+<script src="bridge.js"></script>
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const params = new URLSearchParams(location.search);
+  const pcHost = params.get('pc') || location.host;                       // ?pc=host:port to reach another server
+  const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + pcHost + '/bridge/ws';
+  const lines = [];
+  const log = t => { lines.push(new Date().toLocaleTimeString() + '  ' + t); if (lines.length > 200) lines.shift(); $('log').textContent = lines.join('\n'); };
+
+  const BOARD = { off: ['', 'Board: not connected'], choosing: ['wait', 'Board: choose it in the list'], connecting: ['wait', 'Board: connecting…'],
+                  connected: ['ok', 'Board: connected'], lost: ['bad', 'Board: reconnecting…'] };
+  const PC = { off: ['', 'OpenMix: waiting for the board'], connecting: ['wait', 'OpenMix: connecting…'], connected: ['ok', 'OpenMix: connected'],
+               retrying: ['bad', 'OpenMix: not reachable, retrying…'] };
+  let wakeLock = null;
+  async function keepAwake(on) {
+    try {
+      if (on && !wakeLock && navigator.wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => wakeLock = null); }
+      if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+    } catch (e) { /* not supported */ }
+  }
+
+  function render(s) {
+    const [bc, bt] = BOARD[s.board] || BOARD.off, [pc, pt] = PC[s.pc] || PC.off;
+    $('boardDot').className = 'dot ' + bc; $('boardText').textContent = bt;
+    $('boardSub').textContent = s.board === 'connected' ? (s.name || '') + (s.fw ? ' · fw ' + s.fw : '')
+      : s.board === 'off' ? 'Turn the board on, then tap Connect board.' : '';
+    $('pcDot').className = 'dot ' + pc; $('pcText').textContent = pt;
+    $('pcSub').textContent = s.pc === 'retrying' ? 'Is OpenMix running with --bridge? ' + pcHost : s.pc === 'connected' ? pcHost : '';
+    const live = s.board !== 'off';
+    $('connect').hidden = live; $('stop').hidden = !live;
+    $('err').textContent = s.error || '';
+    $('stats').textContent = s.board === 'connected' ? `${s.writes} sent to board · ${s.notes} from board` : '';
+    keepAwake(s.board === 'connected');
+  }
+
+  const bridge = OMBridge.create({ bluetooth: navigator.bluetooth, WebSocket, wsUrl, onState: render, log });
+  setInterval(() => render(bridge.state()), 1000);
+
+  if (!navigator.bluetooth || !window.isSecureContext) {
+    $('connect').disabled = true;
+    $('err').textContent = !window.isSecureContext
+      ? 'Open this page over https (your PC\'s Tailscale address), not http.'
+      : 'This browser can\'t use Bluetooth. On iPhone or iPad, open this page in Bluefy.';
+  }
+  $('connect').onclick = () => bridge.connectBoard().catch(e => log('connect: ' + (e.message || e)));
+  $('stop').onclick = () => bridge.disconnect();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) render(bridge.state()); });
+  log('OpenMix address: ' + wsUrl);
+})();
+</script>
+</body>
+</html>

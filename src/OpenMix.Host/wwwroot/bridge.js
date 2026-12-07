@@ -1,0 +1,184 @@
+// OpenMix board bridge: this phone connects to the DropMix board with Web Bluetooth and relays its GATT traffic
+// to OpenMix on the PC over a WebSocket. OpenMix keeps all the board logic (polling, card tracking, lights);
+// this page only moves bytes. Message format: see WebSocketBoardLink.cs.
+'use strict';
+(function (root) {
+  const U = n => n + 'cfd4-2730-4bb8-b160-502596e4c2fe';
+  const SVC = U('0001');
+  const CH = { reqOp: U('0002'), dataTx: U('0003'), opSts: U('0004'), btnSts: U('0005'),
+               imdLed: U('0006'), ledBrtSeq: U('0007'), ledTime: U('0008') };
+  const BATT_SVC = '0000180f-0000-1000-8000-00805f9b34fb', BATT = '00002a19-0000-1000-8000-00805f9b34fb';
+  const DIS_SVC = '0000180a-0000-1000-8000-00805f9b34fb', FW = '00002a26-0000-1000-8000-00805f9b34fb';
+  const REQUIRED = [CH.reqOp, CH.dataTx, CH.opSts];
+  const NOTIFY = [CH.dataTx, CH.opSts, CH.btnSts];
+  const COALESCE = new Set([CH.imdLed, CH.ledBrtSeq]);   // light frames: only the newest queued one matters
+
+  const short = u => String(u).slice(0, 8);
+  const hex = v => { const b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength); let s = ''; for (const x of b) s += x.toString(16).padStart(2, '0'); return s.toUpperCase(); };
+  const unhex = s => { const out = new Uint8Array((s || '').length / 2); for (let i = 0; i < out.length; i++) out[i] = parseInt(s.substr(i * 2, 2), 16); return out; };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  /** deps: { bluetooth, WebSocket, wsUrl, onState(state), log(text) } */
+  function create(deps) {
+    const st = { board: 'off', pc: 'off', name: null, fw: null, writes: 0, notes: 0, error: null };
+    const chars = new Map();
+    const queue = [];
+    let device = null, ws = null, busy = false, wantBoard = false, wsTimer = null, reconnecting = false;
+
+    const log = t => { try { deps.log && deps.log(t); } catch (e) { /* ui */ } };
+    const update = patch => { Object.assign(st, patch); try { deps.onState && deps.onState({ ...st }); } catch (e) { /* ui */ } };
+    const send = m => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+
+    // ---- board (Web Bluetooth) ----
+    async function connectBoard() {          // must run from a tap: requestDevice needs a user gesture
+      if (!deps.bluetooth) throw new Error('This browser has no Web Bluetooth. Open the page in Bluefy.');
+      update({ board: 'choosing', error: null });
+      try {
+        device = await deps.bluetooth.requestDevice({
+          filters: [{ namePrefix: 'DropMix' }, { services: [SVC] }],
+          optionalServices: [SVC, BATT_SVC, DIS_SVC],
+        });
+      } catch (e) { update({ board: 'off', error: e.message || String(e) }); throw e; }
+      device.addEventListener('gattserverdisconnected', onBoardLost);
+      wantBoard = true;
+      try { await openBoard(); }
+      catch (e) {
+        wantBoard = false;
+        try { device.gatt.connected && device.gatt.disconnect(); } catch (x) { /* gone */ }
+        update({ board: 'off', error: e.message || String(e) });
+        throw e;
+      }
+    }
+
+    async function openBoard() {
+      update({ board: 'connecting', name: device.name || 'DropMix' });
+      const server = await device.gatt.connect();
+      const svc = await server.getPrimaryService(SVC);
+      chars.clear();
+      for (const u of Object.values(CH)) {
+        try { chars.set(u, await svc.getCharacteristic(u)); } catch (e) { log(`board has no ${short(u)}`); }
+      }
+      for (const u of REQUIRED) if (!chars.has(u)) throw new Error(`board is missing ${short(u)}`);
+      try { const b = await server.getPrimaryService(BATT_SVC); chars.set(BATT, await b.getCharacteristic(BATT)); }
+      catch (e) { log('no battery service'); }
+      let fw = null;
+      try { const d = await server.getPrimaryService(DIS_SVC); const c = await d.getCharacteristic(FW); fw = new TextDecoder().decode(await c.readValue()).replace(/\0+$/, ''); }
+      catch (e) { /* optional */ }
+      for (const u of NOTIFY) {
+        const c = chars.get(u);
+        if (!c) continue;
+        if (!c.__omHooked) {
+          c.__omHooked = true;
+          c.addEventListener('characteristicvaluechanged', ev => { st.notes++; send({ t: 'n', c: u, d: hex(ev.target.value) }); });
+        }
+        await c.startNotifications();          // iOS asks to pair here the first time
+      }
+      update({ board: 'connected', fw });
+      log(`board connected: ${device.name}${fw ? ' (fw ' + fw + ')' : ''}`);
+      connectPc();
+    }
+
+    async function onBoardLost() {
+      chars.clear();
+      queue.splice(0).forEach(j => send({ t: 'err', id: j.id, e: 'board disconnected' }));
+      send({ t: 'bye', e: 'board disconnected' });
+      closePc();
+      if (reconnecting) return;                // a failed attempt inside the reconnect loop
+      if (!wantBoard) { update({ board: 'off' }); return; }
+      reconnecting = true;
+      update({ board: 'lost' });
+      log('board connection lost; reconnecting…');
+      for (let i = 0; i < 20 && wantBoard; i++) {
+        await sleep(i === 0 ? 500 : 2500);
+        try { await openBoard(); reconnecting = false; return; }
+        catch (e) { log(`reconnect ${i + 1}: ${e.message || e}`); }
+      }
+      reconnecting = false;
+      update({ board: 'off', error: 'Lost the board. Tap Connect board to try again.' });
+    }
+
+    function disconnect() {
+      wantBoard = false;
+      closePc();
+      try { device && device.gatt.connected && device.gatt.disconnect(); } catch (e) { /* gone */ }
+      update({ board: 'off', pc: 'off' });
+    }
+
+    // ---- PC (WebSocket) ----
+    function connectPc() {
+      clearTimeout(wsTimer);
+      if (st.board !== 'connected') return;
+      if (ws && ws.readyState <= 1) return;
+      update({ pc: 'connecting' });
+      const sock = new deps.WebSocket(deps.wsUrl);
+      ws = sock;
+      sock.onopen = () => {
+        update({ pc: 'connected' });
+        log('OpenMix connected');
+        sock.send(JSON.stringify({ t: 'hello', name: device.name || 'DropMix', fw: st.fw }));
+      };
+      sock.onmessage = ev => {
+        let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+        if ((m.t === 'w' || m.t === 'r') && typeof m.id === 'number') enqueue(m);
+      };
+      sock.onclose = () => {
+        if (ws !== sock) return;
+        ws = null;
+        queue.splice(0);                       // OpenMix fails its own pending requests when the socket closes
+        update({ pc: st.board === 'connected' ? 'retrying' : 'off' });
+        if (st.board === 'connected') wsTimer = setTimeout(connectPc, 2000);
+      };
+      sock.onerror = () => { /* onclose follows */ };
+    }
+
+    function closePc() {
+      clearTimeout(wsTimer);
+      const s = ws; ws = null;
+      if (s) try { s.close(1000, 'bridge stopped'); } catch (e) { /* closed */ }
+      update({ pc: 'off' });
+    }
+
+    // ---- relaying requests: one GATT operation at a time ----
+    function enqueue(job) {
+      if (job.t === 'w' && COALESCE.has(job.c))
+        for (const q of queue) if (q.t === 'w' && q.c === job.c && !q.dropped) { q.dropped = true; send({ t: 'ok', id: q.id }); }
+      queue.push(job);
+      pump();
+    }
+
+    async function pump() {
+      if (busy) return;
+      busy = true;
+      try {
+        while (queue.length) {
+          const j = queue.shift();
+          if (j.dropped) continue;
+          try {
+            const d = await run(j);
+            send(d == null ? { t: 'ok', id: j.id } : { t: 'ok', id: j.id, d });
+          } catch (e) {
+            send({ t: 'err', id: j.id, e: (e && e.message) || String(e) });
+          }
+        }
+      } finally { busy = false; }
+    }
+
+    async function run(j) {
+      const c = chars.get(j.c);
+      if (!c) throw new Error(`no characteristic ${short(j.c)}`);
+      if (j.t === 'r') return hex(await c.readValue());
+      const buf = unhex(j.d);
+      st.writes++;
+      if (c.properties && c.properties.write === false && c.properties.writeWithoutResponse) {
+        if (c.writeValueWithoutResponse) await c.writeValueWithoutResponse(buf); else await c.writeValue(buf);
+      } else if (c.writeValueWithResponse) await c.writeValueWithResponse(buf);
+      else await c.writeValue(buf);
+      return null;
+    }
+
+    return { connectBoard, disconnect, state: () => ({ ...st }) };
+  }
+
+  const api = { create, hex, unhex, CH, SVC };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.OMBridge = api;
+})(typeof window !== 'undefined' ? window : globalThis);
