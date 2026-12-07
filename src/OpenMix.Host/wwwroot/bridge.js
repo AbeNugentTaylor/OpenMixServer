@@ -34,14 +34,18 @@
 
     // ---- board (Web Bluetooth) ----
     async function connectBoard() {          // must run from a tap: requestDevice needs a user gesture
-      if (!deps.bluetooth) throw new Error('This browser has no Web Bluetooth. Open the page in Bluefy.');
-      update({ board: 'choosing', error: null });
+      // Look Bluetooth up at tap time, as Dropboard does: Bluefy installs navigator.bluetooth after the page loads.
+      const bt = typeof deps.bluetooth === 'function' ? deps.bluetooth() : deps.bluetooth;
+      if (!bt) throw new Error('This browser has no Web Bluetooth. Open the page in Bluefy.');
+      let request;
       try {
-        // Same request Dropboard makes: Bluefy rejects a service-UUID filter and long UUIDs for standard services.
-        device = await deps.bluetooth.requestDevice({
+        // Same request Dropboard makes, called straight from the tap before anything else runs.
+        request = bt.requestDevice({
           filters: [{ namePrefix: 'DropMix' }],
           optionalServices: [SVC, 'battery_service', 'device_information'],
         });
+        update({ board: 'choosing', error: null });
+        device = await request;
       } catch (e) {
         const msg = e && e.name === 'NotFoundError' ? 'No board chosen.' : describe(e);
         update({ board: 'off', error: msg }); throw e;

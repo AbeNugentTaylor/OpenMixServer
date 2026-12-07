@@ -97,14 +97,12 @@
     keepAwake(s.board === 'connected');
   }
 
-  const bridge = OMBridge.create({ bluetooth: navigator.bluetooth, WebSocket, wsUrl, onState: render, log });
+  const bridge = OMBridge.create({ bluetooth: () => navigator.bluetooth, WebSocket, wsUrl, onState: render, log });
   setInterval(() => render(bridge.state()), 1000);
 
-  if (!navigator.bluetooth || !window.isSecureContext) {
+  if (!window.isSecureContext) {
     $('connect').disabled = true;
-    $('err').textContent = !window.isSecureContext
-      ? 'Open this page over https (your PC\'s Tailscale address), not http.'
-      : 'This browser can\'t use Bluetooth. On iPhone or iPad, open this page in Bluefy.';
+    $('err').textContent = 'Open this page over https (your PC\'s Tailscale address), not http.';
   }
   $('connect').onclick = () => bridge.connectBoard().catch(e => log('connect: ' + (e && typeof e === 'object' ? [e.name, e.message].filter(Boolean).join(': ') : 'Bluetooth error ' + e)));
   $('stop').onclick = () => bridge.disconnect();
