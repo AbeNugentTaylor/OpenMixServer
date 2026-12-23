@@ -1,9 +1,11 @@
+#if WINDOWS
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
 using Windows.Devices.Enumeration;
 using Windows.Security.Cryptography;
 using Windows.Storage.Streams;
+#endif
 
 namespace OpenMix.Board;
 
@@ -13,14 +15,20 @@ namespace OpenMix.Board;
 /// drive the LEDs, read the battery and firmware, and relay the EQ button.
 ///
 /// Not yet tested against hardware (no board available during development); the wire
-/// protocol matches the RE notes and the pure layer in <see cref="BoardProtocol"/>.</summary>
+/// protocol matches the RE notes and the pure layer in <see cref="BoardProtocol"/>.
+///
+/// On other platforms (Linux) only the bridge works (<see cref="ConnectViaLinkAsync"/>): the local radio code is
+/// Windows-only (<c>#if WINDOWS</c>).</summary>
 public sealed class DropMixBoard : IAsyncDisposable
 {
+#if WINDOWS
     private BluetoothLEDevice? _device;
     private GattDeviceService? _svc;
+    private GattCharacteristic? _reqOp, _dataTx, _opSts, _btnSts, _imdLed, _ledBrtSeq, _ledTime, _battery, _firmware;
+#endif
     /// <summary>Set when the board is reached through a bridge (a phone) instead of this PC's radio.</summary>
     private IBoardLink? _link;
-    private GattCharacteristic? _reqOp, _dataTx, _opSts, _btnSts, _imdLed, _ledBrtSeq, _ledTime, _battery, _firmware;
+    private bool _ready;
 
     private readonly SemaphoreSlim _reqLock = new(1, 1);
     private readonly BoardProtocol.FrameReassembler _reassembler = new();
@@ -55,10 +63,18 @@ public sealed class DropMixBoard : IAsyncDisposable
     public Action<string>? Trace { get; set; }
     /// <summary>Raised when the BLE link drops after a successful connect.</summary>
     public event Action? Disconnected;
+#if WINDOWS
     public string? DeviceName => _link?.Name ?? _device?.Name;
+#else
+    public string? DeviceName => _link?.Name;
+#endif
 
     public string? FirmwareVersion { get; private set; }
+#if WINDOWS
     public bool IsConnected => _link != null ? _link.IsConnected : _device?.ConnectionStatus == BluetoothConnectionStatus.Connected;
+#else
+    public bool IsConnected => _link != null && _link.IsConnected;
+#endif
 
     // ---- connection ------------------------------------------------------------
 
@@ -72,6 +88,7 @@ public sealed class DropMixBoard : IAsyncDisposable
     /// <summary>BluetoothBoardReader: not board-ready within 8 s of connecting → disconnect, connection failed.</summary>
     public static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(8);
 
+#if WINDOWS
     /// <summary>Find a board and connect. Boards already paired with Windows are opened directly first
     /// (see <see cref="FindPairedBoardsAsync"/>); otherwise scan adverts. Returns false if none got ready.</summary>
     public async Task<bool> ConnectAsync(TimeSpan timeout, bool includeOta = false)
@@ -121,6 +138,16 @@ public sealed class DropMixBoard : IAsyncDisposable
         ConnectFailed = !ok;
         return ok;
     }
+#else
+    /// <summary>No local Bluetooth driver on this platform: use the phone bridge (<c>--bridge</c>/<c>--ipad</c>).</summary>
+    public Task<bool> ConnectAsync(TimeSpan timeout, bool includeOta = false)
+    {
+        Log?.Invoke("this PC's Bluetooth isn't supported on this OS; reach the board through the phone bridge (--bridge or --ipad)");
+        ConnectFailed = true;
+        return Task.FromResult(false);
+    }
+
+#endif
     /// <summary>Use a board reached through a bridge (see <see cref="IBoardLink"/>); the bridge has already
     /// connected and subscribed. Everything after this (polling, lights, battery) works as with a local board.</summary>
     public Task<bool> ConnectViaLinkAsync(IBoardLink link)
@@ -144,6 +171,7 @@ public sealed class DropMixBoard : IAsyncDisposable
     /// <summary>The last attempt found a board but couldn't get it ready (the panel's "ERROR CONNECTING").</summary>
     public bool ConnectFailed { get; private set; }
 
+#if WINDOWS
     /// <summary>Paired Bluetooth LE devices whose Windows name looks like a board ("DropMix …").</summary>
     public async Task<IReadOnlyList<DeviceInformation>> FindPairedBoardsAsync(bool includeOta = false)
     {
@@ -341,8 +369,6 @@ public sealed class DropMixBoard : IAsyncDisposable
         }
     }
 
-    private bool _ready;
-
     /// <summary>The board only allows bonded links. Pair from code (Just Works / confirm) so a
     /// console or headless host needs no trip to Windows Settings; already-paired boards skip this.</summary>
     private async Task EnsurePairedAsync(BluetoothLEDevice dev)
@@ -368,8 +394,10 @@ public sealed class DropMixBoard : IAsyncDisposable
         finally { custom.PairingRequested -= OnReq; }
     }
 
+#endif
     private static string Hex(byte[] b) => Convert.ToHexString(b);
 
+#if WINDOWS
     private async Task<ulong> ScanForBoardAsync(TimeSpan timeout, bool includeOta)
     {
         var tcs = new TaskCompletionSource<ulong>();
@@ -491,6 +519,7 @@ public sealed class DropMixBoard : IAsyncDisposable
 
     private void OnDataTx(GattCharacteristic sender, GattValueChangedEventArgs args) => HandleDataTx(ToBytes(args.CharacteristicValue));
 
+#endif
     private void HandleDataTx(byte[] raw)
     {
         Trace?.Invoke($"rx DATA_TX {Hex(raw)}");
@@ -498,14 +527,16 @@ public sealed class DropMixBoard : IAsyncDisposable
         if (_reassembler.NeedsContinue)
         {
             // pull the next fragment
-            WriteCharAsync(BoardUuids.OpSts, _opSts, BoardProtocol.ContinueCommand.ToArray()).ContinueWith(t => Log?.Invoke($"continue failed: {t.Exception?.InnerException?.Message}"), TaskContinuationOptions.OnlyOnFaulted);
+            WriteCharAsync(BoardUuids.OpSts, BoardProtocol.ContinueCommand.ToArray()).ContinueWith(t => Log?.Invoke($"continue failed: {t.Exception?.InnerException?.Message}"), TaskContinuationOptions.OnlyOnFaulted);
             return;
         }
         if (frame is { } f) _pending?.TrySetResult(f);
     }
 
+#if WINDOWS
     private void OnButton(GattCharacteristic sender, GattValueChangedEventArgs args) => HandleButton(ToBytes(args.CharacteristicValue));
 
+#endif
     private void HandleButton(byte[] b)
     {
         Trace?.Invoke($"rx BTN_STS {Hex(b)}");
@@ -520,7 +551,7 @@ public sealed class DropMixBoard : IAsyncDisposable
         try
         {
             _pending = new TaskCompletionSource<BoardProtocol.Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
-            await WriteCharAsync(BoardUuids.ReqOp, _reqOp, request).ConfigureAwait(false);
+            await WriteCharAsync(BoardUuids.ReqOp, request).ConfigureAwait(false);
             var done = await Task.WhenAny(_pending.Task, Task.Delay(timeout ?? TimeSpan.FromSeconds(2)))
                                  .ConfigureAwait(false);
             if (done != _pending.Task) throw new TimeoutException($"no response to op 0x{request[0]:X2}");
@@ -580,19 +611,19 @@ public sealed class DropMixBoard : IAsyncDisposable
     }
 
     public Task SetLedsAsync(IReadOnlyList<LedColor> leds10) =>
-        WriteCharAsync(BoardUuids.ImdLed, _imdLed, BoardProtocol.EncodeImmediateLeds(leds10));
+        WriteCharAsync(BoardUuids.ImdLed, BoardProtocol.EncodeImmediateLeds(leds10));
 
     /// <summary>IMD_LED with 20 pre-encoded bytes (see <see cref="BoardLeds"/>).</summary>
-    public Task SetLedsRawAsync(byte[] bytes20) => WriteCharAsync(BoardUuids.ImdLed, _imdLed, bytes20, optional: true);
+    public Task SetLedsRawAsync(byte[] bytes20) => WriteCharAsync(BoardUuids.ImdLed, bytes20, optional: true);
 
     /// <summary>LED_BRT_SEQ with 20 pre-encoded bytes (5 slots × 8 nibbles).</summary>
-    public Task SetBrightnessRawAsync(byte[] bytes20) => WriteCharAsync(BoardUuids.LedBrtSeq, _ledBrtSeq, bytes20, optional: true);
+    public Task SetBrightnessRawAsync(byte[] bytes20) => WriteCharAsync(BoardUuids.LedBrtSeq, bytes20, optional: true);
 
     public Task SetBrightnessSequenceAsync(float[][] perSlot8) =>
-        WriteCharAsync(BoardUuids.LedBrtSeq, _ledBrtSeq, BoardProtocol.EncodeBrightnessSeq(perSlot8));
+        WriteCharAsync(BoardUuids.LedBrtSeq, BoardProtocol.EncodeBrightnessSeq(perSlot8));
 
     public Task SetLedStepTimeAsync(byte value = 0x14) =>
-        WriteCharAsync(BoardUuids.LedTime, _ledTime, BoardProtocol.LedTime(value), optional: true);
+        WriteCharAsync(BoardUuids.LedTime, BoardProtocol.LedTime(value), optional: true);
 
     public async Task<int> ReadBatteryPercentAsync()
     {
@@ -605,28 +636,39 @@ public sealed class DropMixBoard : IAsyncDisposable
             BatteryLevelChanged?.Invoke(b[0]);
             return b[0];
         }
+#if WINDOWS
         if (_battery == null) return -1;
         var rd = await _battery.ReadValueAsync(BluetoothCacheMode.Uncached);
         if (rd.Status != GattCommunicationStatus.Success || rd.Value.Length == 0) return -1;
         int pct = ToBytes(rd.Value)[0];
         BatteryLevelChanged?.Invoke(pct);
         return pct;
+#else
+        return -1;
+#endif
     }
 
     // ---- buffer helpers --------------------------------------------------------
 
     /// <summary>Write through the bridge when there is one, else to the local characteristic. Optional
     /// characteristics the board doesn't have are skipped (lights); required ones throw.</summary>
-    private Task WriteCharAsync(Guid uuid, GattCharacteristic? c, byte[] data, bool optional = false)
+    private Task WriteCharAsync(Guid uuid, byte[] data, bool optional = false)
     {
         if (_link != null)
         {
             Trace?.Invoke($"tx {uuid.ToString()[..8]} {Hex(data)} (bridge)");
             return _link.WriteAsync(uuid, data);
         }
-        if (c != null) return WriteAsync(c, data);
+#if WINDOWS
+        if (LocalChar(uuid) is { } c) return WriteAsync(c, data);
+#endif
         return optional ? Task.CompletedTask : Task.FromException(new IOException($"write {uuid.ToString()[..8]}: characteristic missing"));
     }
+
+#if WINDOWS
+    private GattCharacteristic? LocalChar(Guid uuid) =>
+        uuid == BoardUuids.ReqOp ? _reqOp : uuid == BoardUuids.OpSts ? _opSts : uuid == BoardUuids.ImdLed ? _imdLed
+        : uuid == BoardUuids.LedBrtSeq ? _ledBrtSeq : uuid == BoardUuids.LedTime ? _ledTime : null;
 
     private async Task WriteAsync(GattCharacteristic c, byte[] data)
     {
@@ -644,16 +686,21 @@ public sealed class DropMixBoard : IAsyncDisposable
         CryptographicBuffer.CopyToByteArray(buffer, out byte[] bytes);
         return bytes ?? Array.Empty<byte>();
     }
+#endif
 
     public async ValueTask DisposeAsync()
     {
         try
         {
+#if WINDOWS
             if (_dataTx != null) _dataTx.ValueChanged -= OnDataTx;
             if (_btnSts != null) _btnSts.ValueChanged -= OnButton;
+#endif
             if (_link != null) { _link.Received -= OnLinkReceived; await _link.DisposeAsync(); }
+#if WINDOWS
             _svc?.Dispose();
             _device?.Dispose();
+#endif
         }
         catch { /* ignore */ }
     }

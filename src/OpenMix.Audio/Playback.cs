@@ -1,3 +1,4 @@
+#if WINDOWS
 using NAudio.Wave;
 
 namespace OpenMix.Audio;
@@ -35,3 +36,16 @@ public sealed class MixPlayer : IDisposable
     public void Stop() { _out?.Stop(); }
     public void Dispose() { _out?.Dispose(); _out = null; }
 }
+#else
+namespace OpenMix.Audio;
+
+/// <summary>Speaker output uses Windows audio (NAudio/WinMM). Elsewhere stream the mix instead (--ipad /
+/// --stream-audio); Start() throws so the host reports "no output device" and keeps the mix tracked.</summary>
+public sealed class MixPlayer : IDisposable
+{
+    public MixPlayer(MixEngine mix) { }
+    public void Start() => throw new PlatformNotSupportedException("speaker output is Windows-only here; use --ipad or --stream-audio");
+    public void Stop() { }
+    public void Dispose() { }
+}
+#endif

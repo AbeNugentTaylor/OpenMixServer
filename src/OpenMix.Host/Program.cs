@@ -34,6 +34,9 @@ string root = foundRoot;
     var outW = opt.NoWindow ? new TeeWriter(Console.Out, log) : log;
     Console.SetOut(outW); Console.SetError(outW);
 }
+if (!OperatingSystem.IsWindows() && !Directory.Exists(Path.Combine(root, "DATA")))
+    // the imported content mixes upper/lower case in file names (made on Windows, where case doesn't matter)
+    Console.WriteLine($"warning: {root} is case-sensitive, so some songs and images may not load; put it on a case-insensitive (casefold) folder, see docs/LINUX.md");
 try { var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, opt.Port); probe.Start(); probe.Stop(); }
 catch (System.Net.Sockets.SocketException)
 {

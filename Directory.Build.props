@@ -1,0 +1,11 @@
+<Project>
+  <!-- Windows builds get the Windows SDK (local Bluetooth, the content importer, the native window, speaker output).
+       Elsewhere the same projects build for plain .NET: the headless server for the phone/iPad bridge (`--ipad`),
+       e.g. on Linux. See docs/LINUX.md. Code that needs Windows sits behind #if WINDOWS. -->
+  <PropertyGroup>
+    <OpenMixWindows Condition="'$(OpenMixWindows)' == '' And '$(OS)' == 'Windows_NT'">true</OpenMixWindows>
+    <OpenMixWindows Condition="'$(OpenMixWindows)' == ''">false</OpenMixWindows>
+    <OpenMixTargetFramework Condition="'$(OpenMixWindows)' == 'true'">net9.0-windows10.0.26100.0</OpenMixTargetFramework>
+    <OpenMixTargetFramework Condition="'$(OpenMixWindows)' != 'true'">net9.0</OpenMixTargetFramework>
+  </PropertyGroup>
+</Project>

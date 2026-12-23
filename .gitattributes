@@ -1,0 +1,2 @@
+# shell scripts run on Linux (the Proxmox deploy): keep Unix line endings on Windows checkouts too
+*.sh text eol=lf
