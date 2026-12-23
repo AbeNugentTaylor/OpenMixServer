@@ -3,6 +3,8 @@
 # runs it as a service in iPad mode (`--ipad`), and publishes it at https://openmix.<tailnet>.ts.net/play.html.
 # Run `update-openmix` in the container later to pull and rebuild the newest version.
 set -euo pipefail
+# `pct exec` starts with a short PATH that leaves out /usr/local/bin.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 REPO="${REPO:-https://github.com/AbeNugentTaylor/OpenMixServer.git}"; BRANCH="${BRANCH:-master}"
 export DEBIAN_FRONTEND=noninteractive DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 CONTENT=/srv/openmix/content
@@ -55,7 +57,7 @@ systemctl daemon-reload
 systemctl enable -q openmix
 echo "==> Building OpenMix (a few minutes the first time)"
 mkdir -p /opt/openmix
-update-openmix
+/usr/local/bin/update-openmix
 
 if [ ! -f "$CONTENT/data/cards.csv" ]; then
   echo "!! No OpenMix content in $CONTENT yet; copy it over (deploy-openmix.ps1 does) and run: systemctl restart openmix" >&2
