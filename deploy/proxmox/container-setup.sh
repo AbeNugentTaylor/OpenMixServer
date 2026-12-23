@@ -5,6 +5,8 @@
 set -euo pipefail
 # `pct exec` starts with a short PATH that leaves out /usr/local/bin.
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# It also passes on the host's login session folder (/run/user/0), which doesn't exist here and makes dotnet crash.
+unset XDG_RUNTIME_DIR
 REPO="${REPO:-https://github.com/AbeNugentTaylor/OpenMixServer.git}"; BRANCH="${BRANCH:-master}"
 export DEBIAN_FRONTEND=noninteractive DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 CONTENT=/srv/openmix/content
@@ -24,6 +26,8 @@ cat > /usr/local/bin/update-openmix <<SCRIPT
 #!/usr/bin/env bash
 # Pull the newest OpenMix from GitHub, rebuild it and restart the service.
 set -euo pipefail
+unset XDG_RUNTIME_DIR
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 if [ -d /opt/openmix/src/.git ]; then git -C /opt/openmix/src pull --ff-only
 else git clone -q --depth 50 -b "$BRANCH" "$REPO" /opt/openmix/src; fi
