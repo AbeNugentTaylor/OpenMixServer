@@ -95,6 +95,7 @@
                                  onState: s => { as = s; render(); }, log });
 
   const BOARD = { off: ['', 'Board: not connected'], choosing: ['wait', 'Board: choose it in the list'], connecting: ['wait', 'Board: connecting…'],
+                  pairing: ['bad', 'Board: not paired yet. Tap Pair if iOS asks'],
                   connected: ['ok', 'Board: connected'], lost: ['bad', 'Board: reconnecting…'] };
   const LINK = { off: ['', 'OpenMix: waiting for the board'], connecting: ['wait', 'OpenMix: connecting…'], connected: ['ok', 'OpenMix: connected'],
                  retrying: ['bad', 'OpenMix: not reachable, retrying…'] };
@@ -120,7 +121,7 @@
     const boardOn = bs.board !== 'off';
     $('connect').hidden = boardOn; $('disconnect').hidden = !boardOn;
     $('err').textContent = bs.error || as.error || '';
-    $('pill').classList.toggle('alert', started && (bs.board === 'lost' || bs.pc === 'retrying' || as.state === 'retrying'));
+    $('pill').classList.toggle('alert', started && (bs.board === 'lost' || bs.board === 'pairing' || (bs.board === 'off' && bs.error) || bs.pc === 'retrying' || as.state === 'retrying'));
     if (bs.board === 'connected' || as.state === 'playing') keepAwake(true);
   }
   setInterval(render, 1000);

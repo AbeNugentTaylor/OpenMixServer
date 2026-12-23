@@ -72,6 +72,8 @@
       for (const u of REQUIRED) if (!chars.has(u)) throw new Error(`board is missing ${short(u)}`);
       try { const b = await server.getPrimaryService('battery_service'); chars.set(BATT, await b.getCharacteristic('battery_level')); }
       catch (e) { log('no battery service'); }
+      await ensurePaired();
+      update({ board: 'connecting' });
       let fw = null;
       try { const d = await server.getPrimaryService('device_information'); const c = await d.getCharacteristic('firmware_revision_string'); fw = new TextDecoder().decode(await c.readValue()).replace(/\0+$/, ''); }
       catch (e) { /* optional */ }
@@ -82,11 +84,38 @@
           c.__omHooked = true;
           c.addEventListener('characteristicvaluechanged', ev => { st.notes++; send({ t: 'n', c: u, d: hex(ev.target.value) }); });
         }
-        await c.startNotifications();          // iOS asks to pair here the first time
+        await c.startNotifications();
       }
       update({ board: 'connected', fw });
       log(`board connected: ${device.name}${fw ? ' (fw ' + fw + ')' : ''}`);
       connectPc();
+    }
+
+    // The board refuses every read and write until the link is encrypted (ATT error 15), and Bluefy reports a
+    // subscribe as done even then, so a connected board isn't necessarily usable. One harmless protected write
+    // first: it makes iOS show its pairing request. Then keep the link up and stay quiet while the user answers;
+    // more traffic, or dropping the link, can cancel the request. Subscribing waits until this has worked.
+    async function ensurePaired() {
+      const probe = async () => {
+        const c = chars.get(CH.ledTime);
+        if (c) return writeTo(c, new Uint8Array([0x14]));
+        const b = chars.get(BATT);
+        if (b) return b.readValue();
+      };
+      const until = Date.now() + (deps.pairTimeout || 60000);
+      for (let n = 1; ; n++) {
+        try { await probe(); if (n > 1) log('board paired'); return; }
+        catch (e) {
+          log(`pairing check ${n}: ${describe(e)}`);
+          update({ board: 'pairing' });
+          if (Date.now() >= until) break;
+        }
+        await sleep(deps.pairRetry || 5000);
+        if (!wantBoard || !device.gatt.connected || !chars.size) throw new Error('The board disconnected while pairing. Tap Connect board to try again.');
+      }
+      const err = new Error('Connected, but not paired: the board is refusing requests. Forget DropMix in Bluetooth settings, press the board\'s reset button, then connect again and tap Pair.');
+      err.notPaired = true;
+      throw err;
     }
 
     async function onBoardLost() {
@@ -101,10 +130,20 @@
       log('board connection lost; reconnecting…');
       for (let i = 0; i < 20 && wantBoard; i++) {
         await sleep(i === 0 ? 500 : 2500);
+        if (!wantBoard) break;
         try { await openBoard(); reconnecting = false; return; }
-        catch (e) { log(`reconnect ${i + 1}: ${describe(e)}`); }
+        catch (e) {
+          log(`reconnect ${i + 1}: ${describe(e)}`);
+          if (e && e.notPaired) {
+            wantBoard = reconnecting = false;
+            try { device.gatt.connected && device.gatt.disconnect(); } catch (x) { /* gone */ }
+            update({ board: 'off', error: e.message });
+            return;
+          }
+        }
       }
       reconnecting = false;
+      if (!wantBoard) return;                  // stopped, or connectBoard already reported why
       update({ board: 'off', error: 'Lost the board. Tap Connect board to try again.' });
     }
 
@@ -180,9 +219,11 @@
       if (j.t === 'r') return hex(await c.readValue());
       const buf = unhex(j.d);
       st.writes++;
-      if (c.writeValueWithResponse) await c.writeValueWithResponse(buf); else await c.writeValue(buf);   // as Dropboard does
+      await writeTo(c, buf);
       return null;
     }
+
+    function writeTo(c, buf) { return c.writeValueWithResponse ? c.writeValueWithResponse(buf) : c.writeValue(buf); }   // as Dropboard does
 
     return { connectBoard, disconnect, state: () => ({ ...st }) };
   }

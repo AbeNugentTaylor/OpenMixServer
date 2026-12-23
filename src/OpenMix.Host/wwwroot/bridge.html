@@ -72,6 +72,7 @@
   const log = t => { lines.push(new Date().toLocaleTimeString() + '  ' + t); if (lines.length > 200) lines.shift(); $('log').textContent = lines.join('\n'); };
 
   const BOARD = { off: ['', 'Board: not connected'], choosing: ['wait', 'Board: choose it in the list'], connecting: ['wait', 'Board: connecting…'],
+                  pairing: ['bad', 'Board: not paired yet. Tap Pair if iOS asks'],
                   connected: ['ok', 'Board: connected'], lost: ['bad', 'Board: reconnecting…'] };
   const PC = { off: ['', 'OpenMix: waiting for the board'], connecting: ['wait', 'OpenMix: connecting…'], connected: ['ok', 'OpenMix: connected'],
                retrying: ['bad', 'OpenMix: not reachable, retrying…'] };
