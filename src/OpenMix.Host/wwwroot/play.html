@@ -11,37 +11,66 @@
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; color: #f2f2f2;
                font: 16px/1.4 -apple-system, system-ui, "Segoe UI", sans-serif; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
+  /* everything sits in #stage so the page can turn itself sideways while the phone's rotation lock keeps it upright */
+  #stage { position: fixed; inset: 0; container-type: size; --safe-left: env(safe-area-inset-left); --safe-bottom: env(safe-area-inset-bottom); }
+  @media (orientation: portrait) {
+    .turned #stage { inset: 0 auto auto 100%; width: 100vh; width: 100dvh; height: 100vw; transform: rotate(90deg); transform-origin: 0 0;
+                     --safe-left: env(safe-area-inset-top); --safe-bottom: env(safe-area-inset-left); }
+  }
+  @media (orientation: landscape) { #turn, #upright { display: none; } }
+  .turned #turn, :root:not(.turned) #upright { display: none; }
+  #game { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
   .dot { width: 10px; height: 10px; border-radius: 50%; background: #555; flex: none; display: inline-block; }
   .dot.ok { background: var(--ok); } .dot.wait { background: var(--wait); } .dot.bad { background: var(--bad); }
-  #pill { position: fixed; left: max(10px, env(safe-area-inset-left)); bottom: max(10px, env(safe-area-inset-bottom)); z-index: 10;
-          display: flex; gap: 10px; align-items: center; padding: 8px 12px; border-radius: 999px; background: rgba(20,20,26,.72);
-          backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); font-size: 12px; color: #ddd; cursor: pointer; opacity: .75; }
+  #bar { position: absolute; left: max(10px, var(--safe-left)); bottom: max(10px, var(--safe-bottom)); z-index: 10; display: flex; gap: 8px; align-items: stretch; }
+  #pill, #turn { border-radius: 999px; background: rgba(20,20,26,.72); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+                 font-size: 12px; color: #ddd; cursor: pointer; opacity: .75; }
+  #pill { display: flex; gap: 10px; align-items: center; padding: 8px 12px; }
+  #turn { width: auto; margin: 0; padding: 8px 12px; font-weight: 400; }
   #pill span { display: inline-flex; gap: 5px; align-items: center; }
   #pill.alert { opacity: 1; box-shadow: 0 0 0 2px var(--bad); }
-  .sheet { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.6); }
-  .card { width: min(440px, 92vw); max-height: 88vh; overflow: auto; background: #15151b; border-radius: 18px; padding: 22px; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
+  .sheet { position: absolute; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.6); }
+  .card { width: min(440px, 92%); max-height: 88%; overflow: auto; background: #15151b; border-radius: 18px; padding: 22px; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
   .card h1 { margin: 0 0 6px; font-size: 24px; }
   .card p { margin: 0 0 14px; color: var(--dim); font-size: 15px; }
   button { width: 100%; padding: 14px; margin-top: 10px; border: 0; border-radius: 12px; font: 600 17px/1 inherit; font-family: inherit; background: #f2f2f2; color: #0b0b0f; }
+  button:disabled { opacity: .5; }
   button.secondary { background: #262630; color: #f2f2f2; font-weight: 500; }
   .row { display: flex; gap: 10px; align-items: center; padding: 10px 12px; background: #1d1d25; border-radius: 12px; margin-bottom: 8px; }
   .row b { display: block; font-size: 15px; } .row small { color: var(--dim); font-size: 13px; }
   label.vol { display: flex; gap: 10px; align-items: center; margin: 12px 2px 4px; color: var(--dim); font-size: 14px; }
   label.vol input { flex: 1; }
+  .card ol { margin: 0 0 12px; padding-left: 24px; font-size: 16px; } .card li { margin-bottom: 8px; }
+  .card p.small { font-size: 13px; margin: 14px 0 0; }
+  #pairSheet .card { display: flex; flex-direction: column; padding: 0; overflow: hidden; }   /* the buttons stay put; the steps scroll if they must */
+  #pairSheet .text { overflow: auto; padding: 22px 22px 0; }
+  #pairSheet .go { flex: none; display: flex; gap: 10px; padding: 14px 22px 22px; } #pairSheet .go button { margin-top: 0; }
+  @container (max-height: 480px) {                            /* a phone on its side: wide and compact */
+    .card { width: min(720px, 92%); max-height: 94%; padding: 16px 20px; }
+    .card h1 { font-size: 20px; } .card p { font-size: 14px; margin-bottom: 8px; }
+    .card ol { font-size: 15px; margin-bottom: 6px; } .card li { margin-bottom: 4px; }
+    .card p.small { font-size: 12px; margin-top: 6px; }
+    .rows { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; } .rows .row { margin: 0; }
+    #pairSheet .text { padding: 14px 20px 0; } #pairSheet .go { padding: 10px 20px 14px; } #pairSheet button { padding: 11px; }
+  }
   .err { color: var(--bad); font-size: 14px; min-height: 1em; margin: 8px 2px 0; }
+  #pairErr:empty { display: none; }
   details { margin-top: 12px; color: var(--dim); font-size: 13px; }
   pre { white-space: pre-wrap; word-break: break-word; font: 11px/1.4 ui-monospace, Menlo, monospace; background: #0e0e13; padding: 8px; border-radius: 8px; max-height: 30vh; overflow: auto; }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
+<div id="stage">
 <iframe id="game" title="OpenMix" allow="autoplay"></iframe>
 
-<div id="pill" hidden>
-  <span><i class="dot" id="pBoard"></i>Board</span>
-  <span><i class="dot" id="pLink"></i>OpenMix</span>
-  <span><i class="dot" id="pSound"></i>Sound</span>
+<div id="bar" hidden>
+  <div id="pill">
+    <span><i class="dot" id="pBoard"></i>Board</span>
+    <span><i class="dot" id="pLink"></i>OpenMix</span>
+    <span><i class="dot" id="pSound"></i>Sound</span>
+  </div>
+  <button id="turn">Rotate</button>
 </div>
 
 <div class="sheet" id="startSheet">
@@ -57,11 +86,15 @@
 <div class="sheet" id="panel" hidden>
   <div class="card">
     <h1>Connections</h1>
+    <div class="rows">
     <div class="row"><i class="dot" id="dBoard"></i><div><b id="tBoard">Board</b><small id="sBoard"></small></div></div>
     <div class="row"><i class="dot" id="dLink"></i><div><b id="tLink">OpenMix</b><small id="sLink"></small></div></div>
     <div class="row"><i class="dot" id="dSound"></i><div><b id="tSound">Sound</b><small id="sSound"></small></div></div>
+    </div>
     <button id="connect">Connect board</button>
     <button id="disconnect" class="secondary">Disconnect board</button>
+    <button id="upright" class="secondary">Turn the page upright</button>
+    <button id="pairHelp" class="secondary">How to clear the board's pairing</button>
     <label class="vol">Volume <input type="range" id="vol" min="0" max="1" step="0.01" value="1"></label>
     <p class="err" id="err"></p>
     <details><summary>Playing on the TV</summary>
@@ -70,6 +103,25 @@
     <details><summary>Log</summary><pre id="log"></pre></details>
     <button id="close" class="secondary">Back to the game</button>
   </div>
+</div>
+
+<div class="sheet" id="pairSheet" hidden>
+  <div class="card">
+    <div class="text">
+    <h1>The board won't pair</h1>
+    <p id="pairWhy"></p>
+    <ol>
+      <li id="pairStep1"></li>
+      <li>Hold the DropMix button until one slot turns blue, then let go.</li>
+      <li>Press the button about four times, until every slot flashes green.</li>
+      <li>If the lights go out, wake the board. Then tap <b>Connect board</b>, choose DropMix and tap <b>Pair</b>.</li>
+    </ol>
+    <p class="small">Still refused after that? If DropMix is listed in Settings › Bluetooth, tap the ⓘ next to it, choose Forget This Device, and connect again.</p>
+    <p class="err" id="pairErr"></p>
+    </div>
+    <div class="go"><button id="pairClose" class="secondary">Not now</button><button id="pairGo"></button></div>
+  </div>
+</div>
 </div>
 
 <script src="bridge.js"></script>
@@ -109,7 +161,25 @@
     } catch (e) { /* unsupported */ }
   }
 
+  // The board remembers one device and refuses every other one. Open the steps as soon as it refuses, once per attempt;
+  // they close by themselves if the pairing goes through (iOS may still be showing its own Pair request at that point).
+  let refused = false;
+  function pairSteps() {
+    if (bs.notPaired && !refused) { $('pairSheet').hidden = false; $('panel').hidden = true; }
+    if (bs.board === 'connected') $('pairSheet').hidden = true;
+    refused = !!bs.notPaired;
+    const linked = bs.board === 'pairing', busy = bs.board === 'choosing' || bs.board === 'connecting' || bs.board === 'lost';
+    $('pairWhy').textContent = (linked ? 'If you see a request to pair, tap Pair and this closes by itself. If not, the' : 'The')
+      + ' board is still paired with another device. It only remembers one, so clear it first:';
+    $('pairStep1').textContent = linked ? 'Tap Disconnect board below. One light starts going round the slots.' : 'Check that one light is going round the slots.';
+    $('pairGo').textContent = linked ? 'Disconnect board' : busy ? 'Connecting…' : 'Connect board';
+    $('pairGo').disabled = busy;
+    $('pairErr').textContent = bs.board === 'off' && !bs.notPaired && bs.error || '';   // the retry failed for some other reason
+    $('pairHelp').hidden = !bs.notPaired;
+  }
+
   function render() {
+    pairSteps();
     const [bc, bt] = BOARD[bs.board] || BOARD.off, [lc, lt] = LINK[bs.pc] || LINK.off, [sc, stx] = SOUND[as.state] || SOUND.off;
     $('pBoard').className = $('dBoard').className = 'dot ' + bc;
     $('pLink').className = $('dLink').className = 'dot ' + lc;
@@ -131,14 +201,23 @@
     audio.start();
     if (withBoard) bridge.connectBoard().catch(e => { log('board: ' + (e && (e.message || e.name) || e)); });
     started = true;
-    $('startSheet').hidden = true; $('pill').hidden = false;
+    $('startSheet').hidden = true; $('bar').hidden = false;
   }
   if (!window.isSecureContext) $('startErr').textContent = 'Open this page over https (your PC\'s Tailscale address).';
   $('start').onclick = () => begin(true);
   $('soundOnly').onclick = () => begin(false);
   $('pill').onclick = () => { $('panel').hidden = false; render(); };
   $('close').onclick = () => { $('panel').hidden = true; };
-  $('connect').onclick = () => { audio.start(); bridge.connectBoard().catch(e => log('board: ' + (e && (e.message || e.name) || e))); };
+  const connect = () => { audio.start(); bridge.connectBoard().catch(e => log('board: ' + (e && (e.message || e.name) || e))); };
+  $('connect').onclick = connect;
+  $('pairGo').onclick = () => bs.board === 'pairing' ? bridge.disconnect() : connect();
+  $('pairClose').onclick = () => { $('pairSheet').hidden = true; };
+  $('pairHelp').onclick = () => { $('panel').hidden = true; $('pairSheet').hidden = false; };
+  // turned sideways by the page itself, for a phone with its rotation lock on; ignored once the phone turns the page
+  const turn = on => { document.documentElement.classList.toggle('turned', on); try { localStorage.setItem('om-turned', on ? '1' : ''); } catch (e) { /* private mode */ } };
+  try { turn(localStorage.getItem('om-turned') === '1'); } catch (e) { /* private mode */ }
+  $('turn').onclick = () => turn(true);
+  $('upright').onclick = () => { turn(false); $('panel').hidden = true; };
   $('disconnect').onclick = () => bridge.disconnect();
   $('vol').oninput = e => audio.setVolume(+e.target.value);
   document.addEventListener('visibilitychange', () => { if (!document.hidden && started) { audio.start(); render(); } });

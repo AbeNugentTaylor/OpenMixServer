@@ -40,6 +40,9 @@ board  ←Bluetooth→  phone (bridge.html in Bluefy / Chrome)  ←WebSocket ove
 device. With the light chasing, hold the DropMix button until one slot turns blue, let go, then press it about four
 times until every slot flashes green. Then connect from the new device and tap Pair. Details in `BOARD.md`.
 
+The play page (`/play.html`) opens these steps by itself when the board refuses to pair. Its **Rotate** button turns the
+page sideways on a phone whose rotation lock is on; tap the status dots and **Turn the page upright** to turn it back.
+
 ## How it works
 
 - `OpenMix.Board/WebSocketBoardLink.cs`: the PC end; `DropMixBoard.ConnectViaLinkAsync` uses it in place of

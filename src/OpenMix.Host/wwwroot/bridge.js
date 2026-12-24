@@ -20,13 +20,17 @@
   const describe = e => e == null ? 'unknown error'
     : typeof e !== 'object' ? `Bluetooth error ${e}`
     : [e.name, e.message].filter(Boolean).join(': ') || JSON.stringify(e);
+  // errors that can only mean a pairing problem: iOS's own words, or its bare codes 14 (the board dropped its side of
+  // the pairing) and 15 (encryption failed). Bluefy often gives just "2", which ensurePaired recognises by when it happens.
+  const isPairingError = e => e === 14 || e === 15 || /encrypt|authenticat|removed pairing/i.test(describe(e));
 
   /** deps: { bluetooth, WebSocket, wsUrl, onState(state), log(text) } */
   function create(deps) {
-    const st = { board: 'off', pc: 'off', name: null, fw: null, writes: 0, notes: 0, error: null };
+    const st = { board: 'off', pc: 'off', name: null, fw: null, writes: 0, notes: 0, error: null, notPaired: false };
     const chars = new Map();
     const queue = [];
     let device = null, ws = null, busy = false, wantBoard = false, wsTimer = null, reconnecting = false;
+    let attempt = 0;                         // goes up with every connect and disconnect, so an older attempt that is still waiting can't undo a newer one
 
     const log = t => { try { deps.log && deps.log(t); } catch (e) { /* ui */ } };
     const update = patch => { Object.assign(st, patch); try { deps.onState && deps.onState({ ...st }); } catch (e) { /* ui */ } };
@@ -44,19 +48,22 @@
           filters: [{ namePrefix: 'DropMix' }],
           optionalServices: [SVC, 'battery_service', 'device_information'],
         });
-        update({ board: 'choosing', error: null });
+        update({ board: 'choosing', error: null, notPaired: false });
         device = await request;
       } catch (e) {
         const msg = e && e.name === 'NotFoundError' ? 'No board chosen.' : describe(e);
         update({ board: 'off', error: msg }); throw e;
       }
+      device.removeEventListener && device.removeEventListener('gattserverdisconnected', onBoardLost);
       device.addEventListener('gattserverdisconnected', onBoardLost);
+      const mine = ++attempt;
       wantBoard = true;
       try { await openBoard(); }
       catch (e) {
+        if (mine !== attempt) throw e;
         wantBoard = false;
         try { device.gatt.connected && device.gatt.disconnect(); } catch (x) { /* gone */ }
-        update({ board: 'off', error: describe(e) });
+        update({ board: 'off', error: e && e.notPaired ? e.message : describe(e), notPaired: st.notPaired || isPairingError(e) });
         throw e;
       }
     }
@@ -86,7 +93,7 @@
         }
         await c.startNotifications();
       }
-      update({ board: 'connected', fw });
+      update({ board: 'connected', fw, notPaired: false });
       log(`board connected: ${device.name}${fw ? ' (fw ' + fw + ')' : ''}`);
       connectPc();
     }
@@ -102,16 +109,18 @@
         const b = chars.get(BATT);
         if (b) return b.readValue();
       };
-      const until = Date.now() + (deps.pairTimeout || 60000);
+      const mine = attempt, until = Date.now() + (deps.pairTimeout || 60000);
       for (let n = 1; ; n++) {
         try { await probe(); if (n > 1) log('board paired'); return; }
         catch (e) {
+          if (mine !== attempt) throw e;
           log(`pairing check ${n}: ${describe(e)}`);
-          update({ board: 'pairing' });
+          // notPaired opens the page's reset steps. Not when a board that was working just went out of range again.
+          update({ board: 'pairing', notPaired: st.notPaired || !reconnecting || device.gatt.connected });
           if (Date.now() >= until) break;
         }
         await sleep(deps.pairRetry || 5000);
-        if (!wantBoard || !device.gatt.connected || !chars.size) throw new Error('The board disconnected while pairing. Tap Connect board to try again.');
+        if (mine !== attempt || !wantBoard || !device.gatt.connected || !chars.size) throw new Error('The board disconnected while pairing. Tap Connect board to try again.');
       }
       const err = new Error('Connected, but not paired. The board only remembers one device and refuses all others until you clear it. To clear it: with the light chasing, hold the DropMix button until one slot turns blue, let go, then press it about four times until every slot flashes green. Then connect again and tap Pair.');
       err.notPaired = true;
@@ -126,28 +135,31 @@
       if (reconnecting) return;                // a failed attempt inside the reconnect loop
       if (!wantBoard) { update({ board: 'off' }); return; }
       reconnecting = true;
+      const mine = attempt, current = () => wantBoard && mine === attempt;
       update({ board: 'lost' });
       log('board connection lost; reconnecting…');
-      for (let i = 0; i < 20 && wantBoard; i++) {
+      for (let i = 0; i < 20 && current(); i++) {
         await sleep(i === 0 ? 500 : 2500);
-        if (!wantBoard) break;
+        if (!current()) break;
         try { await openBoard(); reconnecting = false; return; }
         catch (e) {
+          if (!current()) break;
           log(`reconnect ${i + 1}: ${describe(e)}`);
-          if (e && e.notPaired) {
+          if (e && (e.notPaired || isPairingError(e))) {
             wantBoard = reconnecting = false;
             try { device.gatt.connected && device.gatt.disconnect(); } catch (x) { /* gone */ }
-            update({ board: 'off', error: e.message });
+            update({ board: 'off', error: e.notPaired ? e.message : describe(e), notPaired: true });
             return;
           }
         }
       }
       reconnecting = false;
-      if (!wantBoard) return;                  // stopped, or connectBoard already reported why
+      if (!current()) return;                  // stopped, or connectBoard already reported why
       update({ board: 'off', error: 'Lost the board. Tap Connect board to try again.' });
     }
 
     function disconnect() {
+      attempt++;
       wantBoard = false;
       closePc();
       try { device && device.gatt.connected && device.gatt.disconnect(); } catch (e) { /* gone */ }
