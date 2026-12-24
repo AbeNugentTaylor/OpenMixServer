@@ -19,6 +19,15 @@ dotnet run --project src/OpenMix.Board.TestConsole -- <content>/data/cards.csv -
   `OpenMix.Board.TestConsole -- --scan` lists paired boards and their link state before the advert scan.
 - Pairing is done from code (`DropMixBoard.EnsurePairedAsync`, Just Works). Pairing it to the PC
   removed the phone's bond once; the phone app re-pairs by itself.
+- **Clearing the pairing** (found on hardware 2026-12-23, board "DropMix M082C88"; not in the manual): with the
+  light chasing, hold the DropMix button until one slot turns blue, let go, then press it about four times (each
+  press flips the light) until all five slots flash green. Wake the board and pair the new device.
+  - That board keeps **one** pairing. While it has one, every other device can connect, but pairing is answered
+    with SMP `Pairing Failed: Pairing not supported (0x05)` (seen with btmon on a Steam Deck) and every read or
+    write with ATT 0x0F, insufficient encryption. Forgetting the board on the paired device doesn't free it.
+  - Fresh batteries, the reset button on the back, and only holding the DropMix button don't clear it.
+  - Lights: one light chasing round the slots = waiting for a connection; all slots solid blue-white = connected,
+    but nothing is controlling it (usually not paired); empty slots dark = working.
 - `/api/info` → `boardStatus` {state: scanning | searching | connected | lost, name, firmware, battery}.
 - If the link drops, the host lifts every card the board had reported, so the reconnect re-reads them
   without placing them twice.

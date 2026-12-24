@@ -19,6 +19,14 @@ using OpenMix.Game;
 
 if (args.Length > 0 && args[0] == "--import") { Environment.ExitCode = ImportCli.Run(args[1..]); return; }
 var opt = Options.Parse(args);
+if (opt.Unknown.Count > 0)
+{   // Don't start anyway: a mistyped or newer option used to be skipped, and the app then ran in its normal mode,
+    // which pairs this PC with the board over its own Bluetooth.
+    Notice.Show($"OpenMix doesn't know {(opt.Unknown.Count == 1 ? "this option" : "these options")}: {string.Join(" ", opt.Unknown)}\n\n"
+        + "It didn't start. Check the spelling, or update OpenMix if the option is newer than this copy.");
+    Environment.ExitCode = 2;
+    return;
+}
 string? foundRoot = opt.Root ?? TryFindContentRoot();
 if (foundRoot == null)
 {   // first run: no imported content yet -> the setup screen (import from the user's own APK + OBB), then restart
@@ -1182,10 +1190,27 @@ sealed class BoardStatus
     public int[] UnknownSlots { get; set; } = Array.Empty<int>();  // slots holding a card the database doesn't know (> 2 s)
 }
 
+/// <summary>A message for whoever started the app. The Windows app has no console, so it also gets a dialog.</summary>
+static class Notice
+{
+    public static void Show(string text)
+    {
+        Console.Error.WriteLine(text);
+#if WINDOWS
+        if (Environment.UserInteractive) MessageBoxW(IntPtr.Zero, text, "OpenMix", 0x30);   // MB_ICONWARNING, OK
+#endif
+    }
+#if WINDOWS
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern int MessageBoxW(IntPtr owner, string text, string caption, uint type);
+#endif
+}
+
 sealed class Options
 {
     public int Port = 5080; public bool Board; public bool NoBoard; public bool BoardTrace; public bool NoAudio; public bool NoWindow; public bool BoardSim; public bool NoGate; public bool Bridge; public bool StreamAudio; public bool RemoteHost; public int Hand = 5;
     public double GraceSeconds = 15; public string? Root; public string Mode = "freestyle";
+    public readonly List<string> Unknown = new();
     public static Options Parse(string[] a)
     {
         var o = new Options();
@@ -1210,6 +1235,7 @@ sealed class Options
                 case "--grace": o.GraceSeconds = double.Parse(a[++i], System.Globalization.CultureInfo.InvariantCulture); break;
                 case "--root": case "--content": o.Root = a[++i]; break;
                 case "--mode": o.Mode = a[++i]; break;
+                default: o.Unknown.Add(a[i]); break;
             }
         if (!o.NoWindow && !o.NoBoard) o.Board = true;      // the standalone app uses the board unless told not to
         return o;

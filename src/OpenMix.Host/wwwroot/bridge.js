@@ -113,7 +113,7 @@
         await sleep(deps.pairRetry || 5000);
         if (!wantBoard || !device.gatt.connected || !chars.size) throw new Error('The board disconnected while pairing. Tap Connect board to try again.');
       }
-      const err = new Error('Connected, but not paired: the board is refusing requests. Forget DropMix in Bluetooth settings, press the board\'s reset button, then connect again and tap Pair.');
+      const err = new Error('Connected, but not paired. The board only remembers one device and refuses all others until you clear it. To clear it: with the light chasing, hold the DropMix button until one slot turns blue, let go, then press it about four times until every slot flashes green. Then connect again and tap Pair.');
       err.notPaired = true;
       throw err;
     }

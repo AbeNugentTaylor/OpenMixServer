@@ -36,6 +36,10 @@ board  ←Bluetooth→  phone (bridge.html in Bluefy / Chrome)  ←WebSocket ove
    board on and tap **Connect board**. The first time, iOS asks to pair with the board.
 4. Keep the bridge page open with the screen on while you play. iOS pauses background pages.
 
+**Moving the board to another phone or iPad**, or if it connects but no cards register: the board only remembers one
+device. With the light chasing, hold the DropMix button until one slot turns blue, let go, then press it about four
+times until every slot flashes green. Then connect from the new device and tap Pair. Details in `BOARD.md`.
+
 ## How it works
 
 - `OpenMix.Board/WebSocketBoardLink.cs`: the PC end; `DropMixBoard.ConnectViaLinkAsync` uses it in place of
